@@ -44,11 +44,21 @@ class FileFlixClientTest {
     }
 
     @Test
-    fun `isValidUrl validates HTTP and HTTPS URLs`() {
+    fun `isValidUrl validates HTTP and HTTPS URLs and rejects other schemes`() {
         assertTrue(FileFlixClient.isValidUrl("http://192.168.1.100:3000"))
         assertTrue(FileFlixClient.isValidUrl("10.0.2.2:3000"))
         assertFalse(FileFlixClient.isValidUrl(""))
         assertFalse(FileFlixClient.isValidUrl("not a url"))
+        assertFalse(FileFlixClient.isValidUrl("ftp://192.168.1.100"))
+        assertFalse(FileFlixClient.isValidUrl("http://192.168.1.100:99999"))
+    }
+
+    @Test
+    fun `normalizeUrl strips query and fragment`() {
+        assertEquals(
+            "http://192.168.1.50:7010",
+            FileFlixClient.normalizeUrl("192.168.1.50:7010/?foo=bar#frag"),
+        )
     }
 
     @Test
@@ -81,6 +91,17 @@ class FileFlixClientTest {
             "/api/config",
             recorded.path,
         )
+    }
+
+    @Test
+    fun `validateServer rejects unrelated empty JSON object`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{}"""),
+        )
+        val result = client.validateServer(server.url("/").toString())
+        assertTrue(result.isFailure)
     }
 
     @Test
@@ -142,7 +163,7 @@ class FileFlixClientTest {
     }
 
     @Test
-    fun `search parses search results`() = runTest {
+    fun `search parses results even when dir field is omitted`() = runTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -153,7 +174,6 @@ class FileFlixClientTest {
                         "results": [
                             {
                                 "name": "demo.mp4",
-                                "dir": false,
                                 "rel": "Movies/demo.mp4",
                                 "cat": "video",
                                 "size": 2048
@@ -176,10 +196,68 @@ class FileFlixClientTest {
             1,
             search.results.size,
         )
+        assertFalse(search.results[0].dir)
         assertEquals(
             "demo.mp4",
             search.results[0].name,
         )
+    }
+
+    @Test
+    fun `getMeta parses subtitleStreams with lang and bitmap`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                        "available": true,
+                        "container": "matroska,webm",
+                        "duration": 120.5,
+                        "subtitleStreams": [
+                            {
+                                "id": 2,
+                                "index": 2,
+                                "ordinal": 0,
+                                "codec": "subrip",
+                                "lang": "eng",
+                                "title": "English",
+                                "bitmap": false
+                            },
+                            {
+                                "id": 3,
+                                "index": 3,
+                                "ordinal": 1,
+                                "codec": "hdmv_pgs_subtitle",
+                                "lang": "spa",
+                                "title": "PGS",
+                                "bitmap": true
+                            }
+                        ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val result = client.getMeta(server.url("/").toString(), "Movies/test.mkv")
+        assertTrue(result.isSuccess)
+        val meta = result.getOrNull()!!
+        assertEquals("matroska,webm", meta.container)
+        assertEquals(2, meta.subtitles.size)
+        assertEquals(2, meta.subtitles[0].index)
+        assertEquals("eng", meta.subtitles[0].language)
+        assertFalse(meta.subtitles[0].bitmap)
+        assertTrue(meta.subtitles[1].bitmap)
+    }
+
+    @Test
+    fun `client returns failure instead of throwing on invalid URLs and HTTP errors`() = runTest {
+        assertTrue(client.browse("not-a-valid-url:99999", "").isFailure)
+        assertTrue(client.search("ftp://bad", "x").isFailure)
+        assertTrue(client.getMeta("http://bad:99999", "a.mp4").isFailure)
+
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertTrue(client.getPoster(server.url("/").toString(), "Movie.mp4").isFailure)
     }
 
     @Test
@@ -198,6 +276,14 @@ class FileFlixClientTest {
                 base,
                 "Videos/demo.mp4",
                 12345L,
+            ),
+        )
+        assertEquals(
+            "http://192.168.1.10:3000/api/thumb?path=Videos%2Fdemo.mp4",
+            client.buildThumbUrl(
+                base,
+                "Videos/demo.mp4",
+                0L,
             ),
         )
         assertEquals(

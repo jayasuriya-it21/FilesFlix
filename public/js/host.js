@@ -1,18 +1,18 @@
 'use strict';
 
-/* FileFlix host panel: first-run setup, login, media directory picker,
+/* FilesFlix host panel: first-run setup, login, media directory picker,
  * live system status, activity log. Talks only to /api/host/*. */
 
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const AUTHED = 'authed';
   const gate = $('gate');
   const gateTitle = $('gateTitle');
   const gateBtn = $('gateBtn');
   const gateErr = $('gateErr');
+  const setupTokenInput = $('setupToken');
 
-  let panel = null; // cached /api/host/panel data
+  let statTimer = null;
 
   function note(el, text, isErr) {
     el.textContent = text || '';
@@ -23,65 +23,80 @@
 
   async function boot() {
     const res = await fetch('/api/host/session');
+    if (!res.ok) throw new Error('session-failed');
     const s = await res.json();
     if (s.authed) {
       authenticated(true);
     } else if (s.needsSetup) {
       gateTitle.textContent = 'Create the host password';
       $('pw').autocomplete = 'new-password';
-      $('pw').placeholder = 'Choose a password (min 4 characters)';
+      $('pw').placeholder = 'Choose a password (min 8 characters)';
+      if (setupTokenInput) setupTokenInput.hidden = !!s.setupAllowed;
       gateBtn.textContent = 'Create password';
       gate.hidden = false;
     } else {
       gateTitle.textContent = 'Host login';
       $('pw').placeholder = 'Password';
+      if (setupTokenInput) setupTokenInput.hidden = true;
       gateBtn.textContent = 'Log in';
       gate.hidden = false;
     }
   }
 
   async function gateGo() {
+    if (gateBtn.disabled) return;
     const password = $('pw').value;
     if (!password) { note(gateErr, 'Enter a password first.', true); return; }
     note(gateErr);
-    // Decide setup vs login by re-reading state.
-    const s = await (await fetch('/api/host/session')).json();
-    const url = s.needsSetup ? '/api/host/setup' : '/api/host/login';
-    const r2 = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password })
-    });
-    const body = await r2.json().catch(() => ({}));
-    if (!r2.ok) {
-      note(gateErr, body.error || 'Login failed', true);
-      return;
+    gateBtn.disabled = true;
+    try {
+      // Decide setup vs login by re-reading state.
+      const sr = await fetch('/api/host/session');
+      if (!sr.ok) { note(gateErr, 'Cannot reach the FilesFlix server.', true); return; }
+      const s = await sr.json();
+      const url = s.needsSetup ? '/api/host/setup' : '/api/host/login';
+      const payload = { password };
+      if (s.needsSetup && setupTokenInput && setupTokenInput.value.trim()) {
+        payload.setupToken = setupTokenInput.value.trim();
+      }
+      const r2 = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const body = await r2.json().catch(() => ({}));
+      if (!r2.ok) {
+        note(gateErr, body.error || 'Login failed', true);
+        return;
+      }
+      authenticated(true);
+    } catch (_) {
+      note(gateErr, 'Cannot reach the FilesFlix server.', true);
+    } finally {
+      gateBtn.disabled = false;
     }
-    authenticated(true);
   }
 
   function authenticated(on) {
     gate.hidden = on;
     ['panelLibrary', 'panelSystem', 'panelLogs'].forEach((id) => ($(id).hidden = !on));
     $('logoutBtn').hidden = !on;
+    clearInterval(statTimer);
+    statTimer = null;
     if (on) {
       loadPanel();
       loadRoots();
       loadLogs();
       statTimer = setInterval(loadStats, 3000);
       loadStats();
-    } else {
-      clearInterval(statTimer);
-      statTimer = null;
     }
   }
-
-  let statTimer = null;
 
   async function loadPanel() {
     const res = await fetch('/api/host/panel');
     if (res.status === 401) { authenticated(false); return; }
-    panel = await res.json();
+    if (!res.ok) return;
+    const panel = await res.json();
     $('mediaDir').value = panel.mediaDir || '';
     $('stFfmpeg').textContent = ffLabel(panel.ffmpeg);
     $('stFfmpeg').className = 'v' + (panel.ffmpeg.ffmpeg ? '' : ' danger');
@@ -96,18 +111,20 @@
 
   function ffHint(ff) {
     if (ff.ffmpeg && ff.ffprobe) {
-      return 'With FFmpeg on PATH, FileFlix generates video thumbnails, seek-preview sprites, subtitle tracks and audio-track metadata. It also prefers hardware-accelerated decode when the build provides it.';
+      return 'With FFmpeg on PATH, FilesFlix generates video thumbnails, seek-preview sprites, subtitle tracks and audio-track metadata. It also uses hardware acceleration when available.';
     }
-    return 'FFmpeg/ffprobe were not found. Everything still works for streaming and browsing — you just lose video thumbnails, seek previews and subtitle extraction. Install FFmpeg (Windows: `winget install Gyan.FFmpeg`, Linux: `sudo apt install ffmpeg`) and make sure both binaries are on PATH, or set FFMPEG_PATH explicitly. It is picked up automatically without restarting the server.';
+    return 'FFmpeg/ffprobe were not found. Everything still works for direct streaming and browsing — you just lose HLS transcoding, video thumbnails, seek previews and subtitle extraction. Install FFmpeg (Windows: `winget install Gyan.FFmpeg`, Linux: `sudo apt install ffmpeg`) on PATH, or set FFMPEG_PATH/FFPROBE_PATH and restart the server.';
   }
 
   async function loadRoots() {
     try {
       const res = await fetch('/api/host/roots');
+      if (res.status === 401) { authenticated(false); return; }
+      if (!res.ok) return;
       const data = await res.json();
       const dl = $('rootSuggestions');
       dl.textContent = '';
-      for (const r of data.roots) {
+      for (const r of data.roots || []) {
         const o = document.createElement('option');
         o.value = r;
         dl.appendChild(o);
@@ -129,6 +146,7 @@
         return;
       }
       note($('libMsg'), 'Saved. Clients now browse ' + body.mediaDir);
+      loadLogs();
     } catch (e) {
       note($('libMsg'), e.message, true);
     }
@@ -138,6 +156,7 @@
     try {
       const res = await fetch('/api/host/system');
       if (res.status === 401) { authenticated(false); return; }
+      if (!res.ok) return;
       const s = await res.json();
       $('stCpu').textContent = s.cpuPercent == null ? 'n/a' : s.cpuPercent.toFixed(1) + ' %';
       $('stMem').textContent = (s.memUsedPercent).toFixed(0) + ' % used (' + fmtBytes(s.memTotal - s.memFree) + ' / ' + fmtBytes(s.memTotal) + ')';
@@ -148,25 +167,41 @@
       const mins = Math.floor((up % 3600) / 60);
       $('stUpt').textContent = (days ? days + 'd ' : '') + hrs + 'h ' + mins + 'm';
       $('stNode').textContent = s.node + ' · ' + s.platform;
-      $('stLan').textContent = window.location.host + ' (host: ' + s.hostname + ')';
+      const port = window.location.port ? ':' + window.location.port : '';
+      const lan = Array.isArray(s.lanIPs) && s.lanIPs.length
+        ? s.lanIPs.map((ip) => ip + port).join(', ')
+        : window.location.host;
+      $('stLan').textContent = lan + ' (host: ' + s.hostname + ')';
     } catch (_) { /* transient */ }
   }
 
   async function loadLogs() {
     try {
       const res = await fetch('/api/host/logs?limit=120');
+      if (res.status === 401) { authenticated(false); return; }
+      if (!res.ok) return;
       const data = await res.json();
       const el = $('logList');
       el.textContent = '';
-      for (const e of data.entries) {
+      for (const e of data.entries || []) {
         const line = document.createElement('div');
         const icon = { host_login: '🔓', host_login_failed: '⛔', set_media_dir: '📂', play_or_open: '▶', download: '⬇', subtitle_extract: '💬' }[e.event] || '·';
         line.innerHTML = icon + ' <b></b> — <span></span>';
         line.querySelector('b').textContent = e.event;
-        line.querySelector('span').textContent = new Date(e.ts).toLocaleString() + (e.file ? ' ' + e.file : '') + (e.mediaDir ? ' ' + e.mediaDir : '');
+        const details = [
+          new Date(e.ts).toLocaleString(),
+          e.file,
+          e.mediaDir,
+          e.ip ? 'ip=' + e.ip : '',
+          e.engine ? 'engine=' + e.engine : '',
+          e.code != null ? 'code=' + e.code : '',
+          e.err,
+          e.message
+        ].filter(Boolean).join(' · ');
+        line.querySelector('span').textContent = details;
         el.appendChild(line);
       }
-      if (!data.entries.length) {
+      if (!data.entries || !data.entries.length) {
         el.textContent = 'No activity yet.';
       }
     } catch (_) { /* transient */ }
@@ -189,5 +224,5 @@
     authenticated(false);
   });
 
-  boot().catch(() => note(gateErr, 'Cannot reach the FileFlix server.', true));
+  boot().catch(() => note(gateErr, 'Cannot reach the FilesFlix server.', true));
 })();

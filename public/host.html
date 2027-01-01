@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FileFlix · Host</title>
-<link rel="stylesheet" href="/css/style.css?v=11">
+<title>FilesFlix · Host</title>
+<link rel="stylesheet" href="/css/style.css?v=12">
 <style>
   .host-wrap { max-width: 660px; margin: 30px auto; padding: 0 16px 60px; }
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; margin-bottom: 18px; }
@@ -34,7 +34,7 @@
 <body>
 
 <header id="topbar">
-  <a class="brand" href="/"><span class="logo">▶</span>FileFlix</a>
+  <a class="brand" href="/"><span class="logo">▶</span>FilesFlix</a>
   <div style="flex:1"></div>
   <span id="whoami" class="msg"></span>
   <button id="logoutBtn" class="secondary" hidden>Log out</button>
@@ -46,7 +46,8 @@
   <div id="gate" class="panel">
     <h2 id="gateTitle">Host login</h2>
     <p class="msg" id="gateNote">The host password protects library settings and system status only — the client library at <a href="/">/</a> stays public on your LAN by design.</p>
-    <input id="pw" type="password" placeholder="Password (min 4 characters)" autocomplete="current-password">
+    <input id="pw" type="password" placeholder="Password (min 8 characters)" autocomplete="current-password">
+    <input id="setupToken" type="text" placeholder="Setup token (only needed from non-localhost)" autocomplete="off" hidden>
     <div class="msg err" id="gateErr"></div>
     <button id="gateBtn" class="primary">Log in</button>
   </div>
@@ -84,6 +85,6 @@
 
 </div>
 
-<script src="/js/host.js"></script>
+<script src="/js/host.js?v=2"></script>
 </body>
 </html>

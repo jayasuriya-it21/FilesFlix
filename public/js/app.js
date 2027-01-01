@@ -743,7 +743,8 @@
       const wrap = document.createElement('div');
       wrap.className = 'filesEmpty';
       if (state.searchQuery) {
-        wrap.innerHTML = I.search + '<h3>No matches</h3><p>No file names contain “' + state.searchQuery.replace(/[<>&"]/g, '') + '”. Try a different word or another filter.</p>';
+        wrap.innerHTML = I.search + '<h3>No matches</h3><p></p>';
+        wrap.querySelector('p').textContent = 'No file names contain “' + state.searchQuery + '”. Try a different word or another filter.';
       } else {
         wrap.innerHTML = I.folder + '<h3>Empty folder</h3><p>This folder has no media in it yet.</p>';
       }
@@ -839,8 +840,8 @@
         openLightbox(e);
         break;
       case 'doc':
-        if (/\.(pdf|txt|md|html?)$/i.test(e.name)) {
-          window.open(streamURL(e.rel), '_blank');
+        if (/\.(pdf|txt|md)$/i.test(e.name)) {
+          window.open(streamURL(e.rel), '_blank', 'noopener,noreferrer');
         } else {
           window.location.href = downloadURL(e.rel);
         }
@@ -868,14 +869,30 @@
     sheetMeta.appendChild(metaChip(fmtSize(entry.size)));
     sheetImg.hidden = false;
     sheetImg.alt = entry.name;
-    
-    // Attempt high-res online poster for the detail sheet hero banner
-    const pTest = new Image();
-    pTest.onload = () => { if (sheetEntry === entry) sheetImg.src = pTest.src; };
-    pTest.onerror = () => { if (sheetEntry === entry) sheetImg.src = thumbURL(entry.rel, entry.mtimeMs); };
     sheetImg.removeAttribute('src');
-    sheetImg.onerror = () => { sheetImg.hidden = true; };
-    pTest.src = posterURL(entry.name);
+    sheetImg.onerror = () => {
+      if (sheetEntry !== entry) return;
+      const fallback = thumbURL(entry.rel, entry.mtimeMs);
+      if (sheetImg.getAttribute('src') !== fallback) {
+        sheetImg.src = fallback;
+      } else {
+        sheetImg.hidden = true;
+      }
+    };
+
+    // Fetch JSON metadata from /api/poster; fall back to local video thumbnail.
+    fetch(posterURL(entry.name))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (sheetEntry !== entry) return;
+        const url = data && data.matched && typeof data.posterUrl === 'string' && /^https?:\/\//i.test(data.posterUrl)
+          ? data.posterUrl
+          : thumbURL(entry.rel, entry.mtimeMs);
+        sheetImg.src = url;
+      })
+      .catch(() => {
+        if (sheetEntry === entry) sheetImg.src = thumbURL(entry.rel, entry.mtimeMs);
+      });
 
     sheet.hidden = false;
     isolateLibrary(true);
@@ -1110,16 +1127,22 @@
   function getFocusableGrid() {
     const selector = [
       '.navlink',
-      '#searchInput',
+      '#search',
+      '#hostBtn',
+      '.folderStrip button',
       '.heroPlay',
       '.heroDetails',
+      '.rowBrowse',
       '.rowCard',
       '#container .card',
       '.chip',
-      '#viewGrid',
-      '#viewList',
-      '.sheetAction',
-      '#sheetClose'
+      '#viewToggle',
+      '#emptyRetry',
+      '#emptyHost',
+      '#sheetPlay',
+      '#sheetFolder',
+      '#sheetClose',
+      '#lightboxClose'
     ].join(',');
     const nodes = Array.from(document.querySelectorAll(selector));
     return nodes.filter((el) => {

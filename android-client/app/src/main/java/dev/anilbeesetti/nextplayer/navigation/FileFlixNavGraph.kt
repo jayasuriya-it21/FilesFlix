@@ -79,6 +79,18 @@ internal fun Context.startFileFlixPlayback(
                 PlayerApi.API_SUBS,
                 subUris.toTypedArray(),
             )
+            val vttFilenames = subUris.indices.map { i ->
+                val rawName = subNames.getOrNull(i).orEmpty()
+                if (rawName.endsWith(".vtt", ignoreCase = true)) {
+                    rawName
+                } else {
+                    "${rawName.substringBeforeLast('.', missingDelimiterValue = "sub_$i")}.vtt"
+                }
+            }
+            putExtra(
+                "subs.filename",
+                vttFilenames.toTypedArray(),
+            )
             if (subNames.isNotEmpty()) {
                 putExtra(
                     PlayerApi.API_SUBS_NAME,

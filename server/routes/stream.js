@@ -16,24 +16,66 @@ hls.startReaper();
 
 const router = express.Router();
 
+const MAX_SUBTITLE_BYTES = 10 * 1024 * 1024; // 10 MB
+
 function contentDisposition(kind, filename) {
   const safe = String(filename).replace(/[\r\n"\\]/g, '_');
-  return kind + '; filename="' + safe + '"; filename*=UTF-8\'\'' + encodeURIComponent(filename);
+  const encoded = encodeURIComponent(filename)
+    .replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return kind + '; filename="' + safe + '"; filename*=UTF-8\'\'' + encoded;
+}
+
+function parseFiniteNonNeg(val) {
+  const n = parseFloat(val);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function pipeFile(res, filePath, opts) {
+  const nodeStream = fs.createReadStream(filePath, opts);
+  const cleanup = () => {
+    if (!res.writableEnded) nodeStream.destroy();
+  };
+  res.on('close', cleanup);
+  nodeStream.on('error', () => {
+    res.off('close', cleanup);
+    if (!res.headersSent) {
+      res.status(404).end();
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+  nodeStream.pipe(res);
 }
 
 // ---- video / audio / image streaming (HTTP Range requests) -----------------
 
 router.get('/stream', async (req, res, next) => {
-  let nodeStream = null;
   try {
     const t = await resolveTarget(req.query.path);
     const st = await fsp.stat(t.abs);
     if (!st.isFile()) throw httpError(400, 'Not a file');
 
+    const filename = t.parts[t.parts.length - 1];
     const mime = types.mimeOf(t.abs);
+    const active = types.isActiveContent(t.abs);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', mime);
-    res.setHeader('Content-Disposition', contentDisposition('inline', t.parts[t.parts.length - 1]));
+    if (active) {
+      // Prevent same-origin stored XSS from HTML/SVG/XML files in the media library.
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.setHeader('Content-Disposition', contentDisposition('attachment', filename));
+    } else {
+      res.setHeader('Content-Disposition', contentDisposition('inline', filename));
+    }
+
+    if (st.size === 0) {
+      if (req.headers.range) {
+        res.setHeader('Content-Range', 'bytes */0');
+        return res.status(416).end();
+      }
+      res.setHeader('Content-Length', 0);
+      return res.end();
+    }
 
     const range = req.headers.range;
     let start = 0;
@@ -74,11 +116,7 @@ router.get('/stream', async (req, res, next) => {
 
     if (req.method === 'HEAD') return res.end();
 
-    nodeStream = fs.createReadStream(t.abs, { start, end, autoClose: true });
-    res.on('close', () => {
-      if (nodeStream && !res.writableEnded) nodeStream.destroy();
-    });
-    nodeStream.pipe(res);
+    pipeFile(res, t.abs, { start, end, autoClose: true });
   } catch (e) { next(e); }
 });
 
@@ -94,8 +132,8 @@ router.get('/download', async (req, res, next) => {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Disposition', contentDisposition('attachment', t.parts[t.parts.length - 1]));
     logger.log('download', { file: t.parts.join('/') });
-    if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(t.abs).pipe(res);
+    if (req.method === 'HEAD' || st.size === 0) return res.end();
+    pipeFile(res, t.abs, { autoClose: true });
   } catch (e) { next(e); }
 });
 
@@ -109,7 +147,7 @@ router.get('/download', async (req, res, next) => {
 
 router.get('/poster', async (req, res, next) => {
   try {
-    const raw = req.query.name || '';
+    const raw = typeof req.query.name === 'string' ? req.query.name : '';
     if (!raw) return res.json({ matched: false, posterUrl: null });
     const p = await poster.findPoster(raw);
     res.json(p || { matched: false, posterUrl: null });
@@ -124,8 +162,8 @@ router.get('/hls/prepare', async (req, res, next) => {
     if (!types.categorize(t.abs).startsWith('video')) {
       return res.json({ mode: 'native', reason: 'not-video' });
     }
-    const audioIdx = req.query.audio != null ? req.query.audio : 0;
-    const startSec = Math.max(0, parseFloat(req.query.start || req.query.ss || 0) || 0);
+    const audioIdx = typeof req.query.audio === 'string' ? req.query.audio : 0;
+    const startSec = parseFiniteNonNeg(req.query.start != null ? req.query.start : req.query.ss);
 
     const info = await meta.metaFor(t.abs, st.mtimeMs, st.size);
     const p = hls.plan(info, t.abs, audioIdx);
@@ -158,6 +196,9 @@ router.get('/hls/prepare', async (req, res, next) => {
 });
 
 router.post('/hls/:key/stop', (req, res) => {
+  if (!/^[a-f0-9]{20}$/.test(String(req.params.key))) {
+    return res.status(400).json({ error: 'Invalid session key' });
+  }
   hls.stopSession(req.params.key);
   res.json({ ok: true });
 });
@@ -165,7 +206,7 @@ router.post('/hls/:key/stop', (req, res) => {
 router.get('/hls/:key/master.m3u8', async (req, res, next) => {
   try {
     const ok = await hls.servePlaylist(res, req.params.key);
-    if (!ok) throw httpError(404, 'No such HLS session');
+    if (!ok && !res.headersSent && !res.writableEnded) throw httpError(404, 'No such HLS session');
   } catch (e) { next(e); }
 });
 
@@ -174,7 +215,7 @@ router.get(['/hls/:key/seg/:name', '/hls/:key/init.mp4', '/hls/:key/:name(seg_\\
     const name = req.params.name || (req.path.endsWith('init.mp4') ? 'init.mp4' : null);
     if (!name) throw httpError(404, 'Invalid segment request');
     const ok = await hls.serveSegment(res, req.params.key, name);
-    if (!ok) throw httpError(404, 'Segment not ready');
+    if (!ok && !res.headersSent && !res.writableEnded) throw httpError(404, 'Segment not ready');
   } catch (e) { next(e); }
 });
 
@@ -185,7 +226,7 @@ router.get('/thumb', async (req, res, next) => {
     const t = await resolveTarget(req.query.path);
     const st = await fsp.stat(t.abs);
     if (!st.isFile()) throw httpError(400, 'Not a file');
-    const mt = req.query.mt ? parseInt(req.query.mt, 10) : null;
+    const mt = typeof req.query.mt === 'string' && req.query.mt ? parseInt(req.query.mt, 10) : null;
     const p = thumbs.thumbPathFor(t.abs, st.mtimeMs, st.size);
     if (mt !== null && mt !== Math.round(st.mtimeMs)) {
       // Client cached a thumbnail for an older version of this file.
@@ -200,7 +241,7 @@ router.get('/thumb', async (req, res, next) => {
     }
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Cache-Control', 'private, max-age=604800');
-    fs.createReadStream(p).pipe(res);
+    pipeFile(res, p, { autoClose: true });
   } catch (e) { next(e); }
 });
 
@@ -236,7 +277,7 @@ router.get('/sprite', async (req, res, next) => {
     if (!st.isFile()) throw httpError(400, 'Not a file');
     const info = await meta.metaFor(t.abs, st.mtimeMs, st.size);
     const duration = info && info.duration;
-    const sprite = await meta.spriteFor(t.abs, st.mtimeMs, duration);
+    const sprite = await meta.spriteFor(t.abs, st.mtimeMs, duration, st.size);
     if (!sprite) return res.json({ available: false });
     res.json({ available: true, ...sprite, duration });
   } catch (e) { next(e); }
@@ -250,7 +291,7 @@ router.get('/spriteImg', async (req, res, next) => {
     if (!info) return res.status(404).end();
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Cache-Control', 'private, max-age=86400');
-    fs.createReadStream(info.path).pipe(res);
+    pipeFile(res, info.path, { autoClose: true });
   } catch (e) { next(e); }
 });
 
@@ -281,12 +322,16 @@ function adjustVttOffset(rawVtt, offsetSec) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const match = line.match(/^(\d{2}:\d{2}:\d{2}[\.,]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[\.,]\d{3})(.*)$/);
+    const match = line.match(/^((?:\d{2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{2}:)?\d{2}:\d{2}[.,]\d{3})(.*)$/);
     if (match) {
       const start = shiftVttTime(match[1].replace(',', '.'), offsetSec);
       const end = shiftVttTime(match[2].replace(',', '.'), offsetSec);
       if (end === null) {
         skippingCue = true;
+        // Drop preceding standalone cue identifier line (e.g. numeric SRT index).
+        if (out.length > 0 && out[out.length - 1].trim() !== '' && !/^WEBVTT\b/i.test(out[out.length - 1])) {
+          out.pop();
+        }
         continue;
       }
       skippingCue = false;
@@ -307,26 +352,31 @@ function adjustVttOffset(rawVtt, offsetSec) {
 
 /**
  * Embedded subtitle stream:  /api/subtitle?path=<rel>&idx=<stream index>&offset=<seconds>
- * External sibling .srt:     /api/subtitle?srt=<rel of the .srt>&offset=<seconds>
+ * External sibling .srt/.vtt: /api/subtitle?srt=<rel of the .srt/.vtt>&offset=<seconds>
  * Always responds with text/vtt (WebVTT), technically converted when needed.
  */
 router.get('/subtitle', async (req, res, next) => {
   try {
-    const offsetSec = Math.max(0, parseFloat(req.query.offset || 0) || 0);
-    res.setHeader('Cache-Control', 'private, max-age=604800');
+    const offsetSec = parseFiniteNonNeg(req.query.offset);
     if (req.query.srt != null && req.query.srt !== '') {
-      // External subtitle file -> tiny SyncRIP→WebVTT transform.
+      // External subtitle file -> tiny SubRip→WebVTT transform.
       const t = await resolveTarget(req.query.srt);
+      const ext = types.extOf(t.abs);
+      if (ext !== 'srt' && ext !== 'vtt') {
+        throw httpError(415, 'Only .srt and .vtt subtitle files are supported');
+      }
       const st = await fsp.stat(t.abs);
       if (!st.isFile()) throw httpError(400, 'Not a file');
+      if (st.size > MAX_SUBTITLE_BYTES) throw httpError(413, 'Subtitle file is too large');
       let raw = await fsp.readFile(t.abs, 'utf8');
-      raw = raw.replace(/^\uFEFF/, '').replace(/^\uFEFF/, '');
+      raw = raw.replace(/^\uFEFF/, '');
       let vtt = raw;
       if (!/^\s*WEBVTT/m.test(vtt)) {
         vtt = 'WEBVTT\n\n' + raw.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
       }
       if (offsetSec > 0) vtt = adjustVttOffset(vtt, offsetSec);
-      res.setHeader('Content-Type', 'text/vtt');
+      res.setHeader('Cache-Control', 'private, max-age=604800');
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
       logger.log('subtitle_use', { file: t.parts.join('/') });
       return res.send(vtt);
     }
@@ -343,14 +393,15 @@ router.get('/subtitle', async (req, res, next) => {
     if (!stream) throw httpError(404, 'No such subtitle stream');
     if (stream.bitmap) throw httpError(415, 'Bitmap subtitles cannot be converted to WebVTT');
 
-    const file = await meta.subtitleFile(t.abs, st.mtimeMs, idx, false);
-    res.setHeader('Content-Type', 'text/vtt');
+    const file = await meta.subtitleFile(t.abs, st.mtimeMs, idx, false, st.size);
+    res.setHeader('Cache-Control', 'private, max-age=604800');
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
     logger.log('subtitle_extract', { file: t.parts.join('/'), idx });
     if (offsetSec > 0) {
       const raw = await fsp.readFile(file, 'utf8');
       return res.send(adjustVttOffset(raw, offsetSec));
     }
-    fs.createReadStream(file).pipe(res);
+    pipeFile(res, file, { autoClose: true });
   } catch (e) { next(e); }
 });
 

@@ -1,37 +1,37 @@
-# FileFlix Android & Google TV Client
+# FilesFlix Android & Google TV Client
 
-This document details the native Android client integration for FileFlix, adapting the upstream [NextPlayer](https://github.com/anilbeesetti/nextplayer) project (GPL-3.0) into a native client for Android mobile phones, tablets, and Android TV / Google TV.
+This document details the native Android client integration for FilesFlix, adapting the upstream [NextPlayer](https://github.com/anilbeesetti/nextplayer) project (GPL-3.0) into a native client for Android mobile phones, tablets, and Android TV / Google TV.
 
 ---
 
 ## 1. Overview & Architecture
 
-The FileFlix Android client is built as an adaptation/fork of NextPlayer under `android-client/`. It combines NextPlayer's native Jetpack Compose multi-module architecture, ExoPlayer/Media3 media engine, and native network protocols (SMB, FTP, SFTP, WebDAV) with direct HTTP REST browsing and streaming against the FileFlix laptop server.
+The FilesFlix Android client is built as an adaptation/fork of NextPlayer under `android-client/`. It combines NextPlayer's native Jetpack Compose multi-module architecture, ExoPlayer/Media3 media engine, and native network protocols (SMB, FTP, SFTP, WebDAV) with direct HTTP REST browsing and streaming against the FilesFlix server.
 
 ### Key Capabilities
-- **Dual Form-Factor Support**: Single multi-flavor APK that supports touch on Android mobile/tablet devices and remote D-pad navigation on Android TV / Google TV (`android.software.leanback` + `android.hardware.touchscreen` optional flags; `LEANBACK_LAUNCHER` intent filter; TV banners).
+- **Dual Form-Factor Support**: Single APK with ABI splits that supports touch on Android mobile/tablet devices and remote D-pad navigation on Android TV / Google TV (`android.software.leanback` + `android.hardware.touchscreen` optional flags; `LEANBACK_LAUNCHER` intent filter; TV banners).
 - **Direct HTTP Playback**: Direct HTTP byte-range streaming (`/api/stream?path=...`) powered by Media3 `DefaultDataSource`, bypassing transcoding for formats supported natively by Android decoders and FFmpeg extensions.
-- **Sidecar & Embedded Subtitles**: Integration with FileFlix's `/api/subtitle` endpoint supporting both sidecar `.srt`/`.vtt` files and embedded subtitle tracks converted to WebVTT.
+- **Sidecar & Embedded Subtitles**: Integration with FilesFlix's `/api/subtitle` endpoint supporting both sidecar `.srt`/`.vtt` files and non-bitmap embedded subtitle tracks discovered via `/api/meta` and served as WebVTT (`subs.filename` set with `.vtt` suffix).
 - **Retained Upstream Network Capabilities**: Native NextPlayer network backends (SMB2/3 via `smbj`, WebDAV via `sardine-android`, FTP via `commons-net`, SFTP via `sshj`) are preserved in source; device/network interoperability remains unverified.
-- **Persistent Server Configuration**: FileFlix server URL is validated against the `/api/config` endpoint and persisted across app restarts using Android Jetpack DataStore (`ApplicationPreferences`).
+- **Persistent Server Configuration**: FilesFlix server URL is validated against the `/api/config` endpoint (requiring `hasMedia: true`) and persisted across app restarts using Android Jetpack DataStore (`ApplicationPreferences`).
 
 ---
 
 ## 2. Server Integration & Endpoints
 
-The native client communicates directly with the FileFlix laptop server over Wi-Fi/LAN:
+The native client communicates directly with the FilesFlix server over Wi-Fi/LAN:
 
 | Endpoint | Method | Client Usage |
 |---|---|---|
 | `/api/config` | `GET` | Validates connection and fetches library root folder name (`{hasMedia, rootName}`). |
 | `/api/browse?dir=<rel>` | `GET` | Retrieves folder contents, including nested directories, files, MIME categories (`video`, `audio`), file sizes, modified timestamps, and pre-cached codecs (`sourceFormats`). |
 | `/api/search?q=<query>` | `GET` | Real-time global library search across the media root. |
-| `/api/meta?path=<rel>` | `GET` | Fetches container metadata, stream durations, audio tracks, and embedded subtitle tracks. |
+| `/api/meta?path=<rel>` | `GET` | Fetches container metadata, duration, and embedded `subtitleStreams` (`lang`, `title`, `codec`, `bitmap`). |
 | `/api/stream?path=<rel>` | `GET` | Streams media binary via HTTP `Range: bytes=start-end` requests (`206 Partial Content`). |
 | `/api/subtitle?srt=<rel>` | `GET` | Serves external sidecar subtitles converted on-the-fly to WebVTT (`text/vtt`). |
-| `/api/subtitle?path=<rel>&idx=<index>` | `GET` | Extracts and serves embedded subtitle track as WebVTT. |
+| `/api/subtitle?path=<rel>&idx=<index>` | `GET` | Extracts and serves embedded non-bitmap subtitle track as WebVTT. |
 | `/api/thumb?path=<rel>&mt=<mtimeMs>` | `GET` | Loads server-generated video thumbnails via Coil `AsyncImage`. |
-| `/api/poster?name=<filename>` | `GET` | Loads online movie/show poster metadata when matched. |
+| `/api/poster?name=<filename>` | `GET` | Client API helper available for online poster lookup (JSON metadata); not yet wired into browse rows. |
 
 ---
 
@@ -40,14 +40,14 @@ The native client communicates directly with the FileFlix laptop server over Wi-
 The client includes remote D-pad navigation support for Android TV and Google TV devices. Complete remote journeys still require device testing:
 
 1. **Focus Ring & Visual Hierarchy**:
-   - Every interactive item utilizes NextPlayer's custom `.tvFocusRing()` modifier, providing high-visibility focus borders and scale transitions when highlighted by a remote control.
-   - List containers utilize `.tvListFocus()` to ensure smooth directional scrolling and scroll-into-view behavior without jumping.
+   - Every interactive item utilizes NextPlayer's custom `.tvFocusRing()` modifier, drawing a `3.dp` focus border matching the item shape when highlighted by a remote control.
+   - List containers utilize `.tvListFocus()` for initial focus placement, `focusRestorer()`, and `focusGroup()`.
 2. **Key Handling**:
    - Directional keys (Up, Down, Left, Right) navigate across the top app bar, breadcrumb chips, and media items.
    - D-pad Center / Enter triggers folder drill-down or starts media playback.
    - Remote Back button steps back through breadcrumb history or exits to the primary media screen.
 3. **Dedicated TV Launch Affordance**:
-   - Manifest declares `android.intent.category.LEANBACK_LAUNCHER` with high-resolution banner `tv_banner` (320x180 px) for the Google TV home screen row.
+   - Manifest declares `android.intent.category.LEANBACK_LAUNCHER` with vector banner `tv_banner` (`1024dp × 576dp`) for the Google TV home screen row (currently retains upstream "Next Player" banner artwork).
 
 ---
 

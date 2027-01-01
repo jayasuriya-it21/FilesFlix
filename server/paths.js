@@ -26,7 +26,8 @@ function mediaRoot() {
 
 function sanitizeRel(rel) {
   if (rel == null) throw httpError(400, 'Missing path');
-  const parts = String(rel).split(/[\\/]+/).filter((p) => p && p !== '.');
+  if (typeof rel !== 'string') throw httpError(400, 'Invalid path');
+  const parts = rel.split(/[\\/]+/).filter((p) => p && p !== '.');
   if (parts.some((p) => p === '..')) throw httpError(400, 'Invalid path');
   return parts;
 }
@@ -35,7 +36,6 @@ async function realPaths() {
   const root = mediaRoot();
   if (!root) throw httpError(503, 'No media directory configured (ask the host)');
   let rootReal;
-  let absReal;
   try {
     rootReal = await fsp.realpath(root);
   } catch (_) {
@@ -63,7 +63,8 @@ async function resolveTarget(rel) {
   const norm = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
   const a = norm(absReal);
   const r = norm(rootReal);
-  if (a !== r && !a.startsWith(r + path.sep)) throw httpError(403, 'Outside media root');
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  if (a !== r && !a.startsWith(prefix)) throw httpError(403, 'Outside media root');
   return { parts, abs: absReal, rootReal, absRoot: path.basename(absReal) };
 }
 

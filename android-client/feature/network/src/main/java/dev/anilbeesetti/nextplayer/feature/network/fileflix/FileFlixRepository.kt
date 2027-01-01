@@ -39,6 +39,12 @@ class FileFlixRepository(
             )
         }
         val result = client.validateServer(normalized)
+        val config = result.getOrNull()
+        if (config != null && !config.hasMedia) {
+            return Result.failure(
+                IllegalStateException("Connected, but no media folder is configured on this FilesFlix server yet. Open /host on the server to pick one."),
+            )
+        }
         if (result.isSuccess) {
             setServerUrl(normalized)
         }
@@ -48,7 +54,7 @@ class FileFlixRepository(
     suspend fun browse(dir: String = ""): Result<FileFlixBrowseResponse> {
         val url = getServerUrl()
         if (url.isBlank()) {
-            return Result.failure(IllegalStateException("No FileFlix server configured"))
+            return Result.failure(IllegalStateException("No FilesFlix server configured"))
         }
         return client.browse(
             url,
@@ -59,7 +65,7 @@ class FileFlixRepository(
     suspend fun search(query: String): Result<FileFlixSearchResponse> {
         val url = getServerUrl()
         if (url.isBlank()) {
-            return Result.failure(IllegalStateException("No FileFlix server configured"))
+            return Result.failure(IllegalStateException("No FilesFlix server configured"))
         }
         return client.search(
             url,
@@ -70,7 +76,7 @@ class FileFlixRepository(
     suspend fun getMeta(path: String): Result<FileFlixMetaResponse> {
         val url = getServerUrl()
         if (url.isBlank()) {
-            return Result.failure(IllegalStateException("No FileFlix server configured"))
+            return Result.failure(IllegalStateException("No FilesFlix server configured"))
         }
         return client.getMeta(
             url,

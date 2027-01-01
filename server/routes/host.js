@@ -2,6 +2,7 @@
 
 const express = require('express');
 const fsp = require('fs').promises;
+const path = require('path');
 
 const config = require('../config');
 const auth = require('../auth');
@@ -17,6 +18,7 @@ router.get('/host/session', (req, res) => {
   res.json({
     authed: auth.isAuthed(req),
     needsSetup: auth.needsSetup(),
+    setupAllowed: auth.isLoopback(req),
     limit: auth.rateLimitStatus(req.ip || '?')
   });
 });
@@ -25,13 +27,22 @@ router.get('/host/session', (req, res) => {
 
 router.post('/host/setup', async (req, res, next) => {
   try {
-    if (!auth.needsSetup()) return res.status(400).json({ error: 'Setup already completed' });
-    const { password } = req.body || {};
-    if (!password || String(password).length < 4) {
-      return res.status(400).json({ error: 'Password must be at least 4 characters' });
+    const ip = req.ip || '?';
+    if (auth.rateLimited(ip)) {
+      return res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.' });
     }
-    config.set({ passwordHash: auth.hashPassword(password) });
-    logger.log('host_setup', {});
+    if (!auth.needsSetup()) return res.status(400).json({ error: 'Setup already completed' });
+    const { password, setupToken } = req.body || {};
+    if (!auth.isLoopback(req) && !auth.verifySetupToken(setupToken)) {
+      auth.recordAttempt(ip);
+      return res.status(403).json({ error: 'First-run setup must be done from localhost or with the console setup token.' });
+    }
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+    config.set({ passwordHash: await auth.hashPassword(password) });
+    auth.clearAttempts(ip);
+    logger.log('host_setup', { ip });
     auth.createSession(res);
     res.json({ ok: true });
   } catch (e) { next(e); }
@@ -46,7 +57,8 @@ router.post('/host/login', async (req, res, next) => {
       return res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.' });
     }
     const { password } = req.body || {};
-    if (!auth.needsSetup() && auth.verifyPassword(password, config.get().passwordHash)) {
+    if (!auth.needsSetup() && typeof password === 'string' && await auth.verifyPassword(password, config.get().passwordHash)) {
+      auth.clearAttempts(ip);
       auth.createSession(res);
       logger.log('host_login', { ip });
       return res.json({ ok: true });
@@ -92,7 +104,7 @@ router.patch('/host/settings', async (req, res, next) => {
     if (typeof mediaDir !== 'string' || !mediaDir.trim()) {
       return res.status(400).json({ error: 'mediaDir is required' });
     }
-    const p = mediaDir.trim();
+    const p = path.resolve(mediaDir.trim());
     let st;
     try {
       st = await fsp.stat(p);
@@ -102,8 +114,17 @@ router.patch('/host/settings', async (req, res, next) => {
     if (!st.isDirectory()) {
       return res.status(400).json({ error: 'Not a directory' });
     }
-    config.set({ mediaDir: p });
-    logger.log('set_media_dir', { mediaDir: p });
+    const realTarget = await fsp.realpath(p);
+    const realData = await fsp.realpath(config.dataDir).catch(() => path.resolve(config.dataDir));
+    const norm = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+    const t = norm(realTarget);
+    const d = norm(realData);
+    const dPrefix = d.endsWith(path.sep) ? d : d + path.sep;
+    if (t === d || t.startsWith(dPrefix)) {
+      return res.status(400).json({ error: 'Cannot expose the FilesFlix data directory' });
+    }
+    config.set({ mediaDir: realTarget });
+    logger.log('set_media_dir', { mediaDir: realTarget });
     res.json({ ok: true, mediaDir: config.get().mediaDir });
   } catch (e) { next(e); }
 });

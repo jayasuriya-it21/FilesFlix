@@ -5,9 +5,12 @@ const path = require('path');
 const os = require('os');
 
 const config = require('./config');
+const auth = require('./auth');
 const logger = require('./logger');
 const ffmpeg = require('./media/ffmpeg');
 const cache = require('./media/cache');
+const thumbs = require('./media/thumbs');
+const hls = require('./media/hls');
 const apiRouter = require('./api');
 
 const app = express();
@@ -18,6 +21,8 @@ app.use(express.json({ limit: '10kb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
   next();
 });
 
@@ -43,7 +48,8 @@ app.use((err, req, res, next) => {
   if (res.headersSent) return;
   const status = err.status || 500;
   if (status >= 500) logger.log('server_error', { message: err.message, path: req.originalUrl });
-  res.status(status).json({ error: err.expose !== false ? err.message : 'Server error' });
+  const message = (err.expose === true || status < 500) ? err.message : 'Server error';
+  res.status(status).json({ error: message });
 });
 
 function lanURLs(port) {
@@ -63,23 +69,29 @@ function lanURLs(port) {
 const port = Number(config.get().port) || 7010;
 const server = app.listen(port, '0.0.0.0', () => {
   logger.log('boot', { port });
-  console.log('\n  FileFlix is running on 0.0.0.0:%d\n', port);
+  console.log('\n  FilesFlix is running on 0.0.0.0:%d\n', port);
   for (const u of lanURLs(port)) console.log('    ' + u);
   console.log('\n    Host panel: ' + lanURLs(port)[0] + '/host');
-  console.log('    Client page is public LAN-wide; /host requires the host password.\n');
+  console.log('    Client page is public LAN-wide; /host requires the host password.');
+  if (auth.needsSetup()) {
+    console.log('    First-run setup is allowed from localhost (or with token: ' + auth.setupToken + ')\n');
+  } else {
+    console.log('');
+  }
   ffmpeg.warm();
   // Prune oversized thumbnail/meta caches shortly after boot, off the critical path.
   setTimeout(() => {
     cache.prune('thumbs', 2000);
     cache.prune('sprites', 300);
-    cache.prune('meta', 3000);
+    cache.prune('meta3', 3000);
     cache.prune('subs', 600);
+    cache.prune('posters', 1000);
   }, 5000).unref();
 });
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
-    console.error('\n  Port ' + port + ' is already in use — another FileFlix (or other app)\n' +
+    console.error('\n  Port ' + port + ' is already in use — another FilesFlix (or other app)\n' +
       '  instance is still running. Either stop it first, or change "port"\n' +
       '  in data/config.json.\n' +
       '  Windows tip: Get-NetTCPConnection -LocalPort ' + port + ' | fl OwningProcess\n');
@@ -91,7 +103,8 @@ server.on('error', (err) => {
 
 async function shutdown() {
   logger.log('shutdown', {});
-  try { await cache.flushQueue(); } catch (e) { /* ignore */ }
+  try { hls.stopAll(); } catch (e) { /* ignore */ }
+  try { await thumbs.flushQueue(); } catch (e) { /* ignore */ }
   try { server.close(() => process.exit(0)); } catch (e) { /* ignore */ }
   setTimeout(() => process.exit(0), 1200).unref();
 }

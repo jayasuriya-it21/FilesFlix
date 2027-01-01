@@ -51,8 +51,14 @@ function categorize(name) {
   return CAT_OF[extOf(name)] || 'other';
 }
 
+const ACTIVE_EXTS = new Set(['html', 'htm', 'xhtml', 'svg', 'xml']);
+
+function isActiveContent(name) {
+  return ACTIVE_EXTS.has(extOf(name));
+}
+
 function mimeOf(name) {
   return MIME[extOf(name)] || DEFAULT_MIME;
 }
 
-module.exports = { categorize, mimeOf, extOf };
+module.exports = { categorize, mimeOf, extOf, isActiveContent };

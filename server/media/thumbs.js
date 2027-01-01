@@ -20,7 +20,6 @@ const ffmpeg = require('./ffmpeg');
  *    renamed or re-generated file never serves a stale image
  */
 
-const CONCURRENCY = 1;
 const GAP_MS = 200;
 const MAX_QUEUE = 120;
 const FAILED_RETRY_MS = 60 * 1000;
@@ -48,12 +47,22 @@ function has(absPath, mtimeMs, size) {
 /** Fire-and-forget: queues a thumbnail if it is missing and ffmpeg exists. */
 function request(absPath, mtimeMs, size) {
   if (!ffmpeg.available().ffmpeg) return;
-  if (failedUntil.has(absPath) && Date.now() < failedUntil.get(absPath)) return;
+  const now = Date.now();
+  const jobKey = `${absPath}|${Math.round(mtimeMs)}|${size}`;
+  if (failedUntil.has(jobKey)) {
+    if (now < failedUntil.get(jobKey)) return;
+    failedUntil.delete(jobKey);
+  }
+  if (failedUntil.size > 500) {
+    for (const [k, exp] of failedUntil) {
+      if (now >= exp) failedUntil.delete(k);
+    }
+  }
   if (has(absPath, mtimeMs, size)) return;
-  if (queue.some((j) => j.absPath === absPath)) return;
+  if (queue.some((j) => j.jobKey === jobKey)) return;
   if (queue.length >= MAX_QUEUE) return;
 
-  queue.push({ absPath, mtimeMs, size });
+  queue.push({ jobKey, absPath, mtimeMs, size });
   if (!running) startWorker();
 }
 
@@ -65,7 +74,7 @@ function startWorker() {
       try {
         await generate(job);
       } catch (_) {
-        failedUntil.set(job.absPath, Date.now() + FAILED_RETRY_MS);
+        failedUntil.set(job.jobKey, Date.now() + FAILED_RETRY_MS);
       }
       await new Promise((r) => setTimeout(r, GAP_MS)); // keep the CPU cool
     }
@@ -109,4 +118,4 @@ async function flushQueue() {
   await new Promise((r) => setTimeout(r, running ? 1200 : 0));
 }
 
-module.exports = { request, has, thumbPathFor };
+module.exports = { request, has, thumbPathFor, flushQueue };

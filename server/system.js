@@ -1,6 +1,5 @@
 'use strict';
 
-const fs = require('fs');
 const fsp = require('fs').promises;
 const os = require('os');
 const path = require('path');
@@ -64,7 +63,7 @@ function lanIPs() {
   for (const list of Object.values(os.networkInterfaces())) {
     for (const ni of list || []) {
       if (ni.family !== 'IPv4' || ni.internal) continue;
-      out.push(ni.address);
+      if (!out.includes(ni.address)) out.push(ni.address);
     }
   }
   return out;
@@ -78,6 +77,7 @@ async function stats() {
     memFree: os.freemem(),
     memUsedPercent: Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 1000) / 10,
     disk,
+    lanIPs: lanIPs(),
     uptimeSec: Math.round(os.uptime()),
     platform: os.platform(),
     hostname: os.hostname(),
@@ -89,26 +89,25 @@ async function stats() {
 // Suggested starting points for the "choose media directory" picker.
 async function suggestedRoots() {
   const home = os.homedir();
-  const roots = [home];
+  const candidates = [home];
   for (const name of ['Desktop', 'Downloads', 'Documents', 'Videos', 'Music', 'Pictures', 'Movies', 'Public']) {
-    roots.push(path.join(home, name));
+    candidates.push(path.join(home, name));
   }
   if (process.platform === 'win32') {
     // Probe drive letters A-Z cheaply; existence of 'X:\' is a fast fail.
     for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
-      roots.push(letter + ':\\');
+      candidates.push(letter + ':\\');
     }
   }
-  rootLoop: for (const r of roots) {
+  const valid = [];
+  for (const r of new Set(candidates)) {
     try {
       const st = await fsp.stat(r);
-      if (!st.isDirectory()) roots.splice(roots.indexOf(r), 1);
-    } catch (_) {
-      roots.splice(roots.indexOf(r), 1);
-    }
-    if (roots.length > 40) break rootLoop;
+      if (st.isDirectory()) valid.push(r);
+    } catch (_) { /* missing or unreadable */ }
+    if (valid.length >= 40) break;
   }
-  return [...new Set(roots)];
+  return valid;
 }
 
 module.exports = { stats, lanIPs, suggestedRoots, diskUsage };

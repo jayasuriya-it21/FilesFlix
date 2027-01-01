@@ -3,6 +3,8 @@ package dev.anilbeesetti.nextplayer.feature.network.fileflix
 import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import dev.anilbeesetti.nextplayer.core.ui.base.MviViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,6 +68,10 @@ class FileFlixBrowseViewModel(
     private val stateInternal = MutableStateFlow(FileFlixBrowseUiState(currentDir = targetDir))
     override val state: StateFlow<FileFlixBrowseUiState> = stateInternal.asStateFlow()
 
+    private var browseJob: Job? = null
+    private var searchJob: Job? = null
+    private var playJob: Job? = null
+
     init {
         viewModelScope.launch {
             repository.serverUrl.collect { url ->
@@ -85,13 +91,14 @@ class FileFlixBrowseViewModel(
     }
 
     private fun loadDirectory(dir: String) {
+        browseJob?.cancel()
         stateInternal.update {
             it.copy(
                 isLoading = true,
                 error = null,
             )
         }
-        viewModelScope.launch {
+        browseJob = viewModelScope.launch {
             repository.browse(dir).fold(
                 onSuccess = { resp ->
                     stateInternal.update {
@@ -108,7 +115,7 @@ class FileFlixBrowseViewModel(
                     stateInternal.update {
                         it.copy(
                             isLoading = false,
-                            error = err.message ?: "Failed to connect to FileFlix server",
+                            error = err.message ?: "Failed to connect to FilesFlix server",
                         )
                     }
                 },
@@ -117,23 +124,28 @@ class FileFlixBrowseViewModel(
     }
 
     private fun executeSearch(query: String) {
+        searchJob?.cancel()
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
             stateInternal.update {
                 it.copy(
                     searchQuery = "",
                     searchResults = emptyList(),
+                    isLoading = false,
+                    error = null,
                 )
             }
             return
         }
         stateInternal.update {
             it.copy(
-                searchQuery = trimmed,
+                searchQuery = query,
                 isLoading = true,
+                error = null,
             )
         }
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
+            delay(250)
             repository.search(trimmed).fold(
                 onSuccess = { resp ->
                     stateInternal.update {
@@ -176,9 +188,14 @@ class FileFlixBrowseViewModel(
             is FileFlixBrowseAction.Search -> executeSearch(action.query)
 
             is FileFlixBrowseAction.ToggleSearch -> {
+                if (!action.enabled) {
+                    searchJob?.cancel()
+                }
                 stateInternal.update {
                     it.copy(
                         isSearching = action.enabled,
+                        isLoading = if (!action.enabled) false else it.isLoading,
+                        error = if (!action.enabled) null else it.error,
                         searchQuery = if (!action.enabled) "" else it.searchQuery,
                         searchResults = if (!action.enabled) emptyList() else it.searchResults,
                     )
@@ -197,6 +214,8 @@ class FileFlixBrowseViewModel(
             is FileFlixBrowseAction.ConnectServer -> connectToServer(action.url)
 
             is FileFlixBrowseAction.Disconnect -> {
+                browseJob?.cancel()
+                searchJob?.cancel()
                 viewModelScope.launch {
                     repository.clearServerUrl()
                     stateInternal.update {
@@ -231,6 +250,7 @@ class FileFlixBrowseViewModel(
         viewModelScope.launch {
             repository.validateAndSave(url).fold(
                 onSuccess = {
+                    // The repository.serverUrl collector automatically triggers loadDirectory(targetDir).
                     stateInternal.update {
                         it.copy(
                             isConnecting = false,
@@ -238,13 +258,12 @@ class FileFlixBrowseViewModel(
                             connectError = null,
                         )
                     }
-                    loadDirectory(targetDir)
                 },
                 onFailure = { err ->
                     stateInternal.update {
                         it.copy(
                             isConnecting = false,
-                            connectError = err.message ?: "Could not connect to FileFlix server",
+                            connectError = err.message ?: "Could not connect to FilesFlix server",
                         )
                     }
                 },
@@ -278,55 +297,60 @@ class FileFlixBrowseViewModel(
         }
         val playlistNames = playableItems.map { it.name }
 
-        // Find sibling subtitle file if present (e.g. demo.mp4 with demo.srt)
-        val subUris = mutableListOf<Uri>()
-        val subNames = mutableListOf<String>()
-
         val baseName = entry.name.substringBeforeLast('.')
-        val siblingSrt = currentList.firstOrNull {
-            !it.dir && it.name.startsWith(
-                baseName,
-                ignoreCase = true,
-            ) &&
-                (
-                    it.name.endsWith(
-                        ".srt",
-                        ignoreCase = true,
-                    ) ||
-                        it.name.endsWith(
-                            ".vtt",
-                            ignoreCase = true,
-                        )
+        val siblingSubs = currentList.filter { item ->
+            if (item.dir) return@filter false
+            val isSubExt = item.name.endsWith(".srt", ignoreCase = true) ||
+                item.name.endsWith(".vtt", ignoreCase = true)
+            if (!isSubExt) return@filter false
+            val stem = item.name.substringBeforeLast('.')
+            stem.equals(baseName, ignoreCase = true) || stem.startsWith("$baseName.", ignoreCase = true)
+        }
+
+        playJob?.cancel()
+        playJob = viewModelScope.launch {
+            val subUris = mutableListOf<Uri>()
+            val subNames = mutableListOf<String>()
+
+            if (siblingSubs.isNotEmpty()) {
+                for (sub in siblingSubs) {
+                    val subUrl = repository.client.buildSubtitleUrl(
+                        serverUrl,
+                        entry.rel,
+                        srtRel = sub.rel,
                     )
-        }
+                    subUris.add(Uri.parse(subUrl))
+                    subNames.add(sub.name)
+                }
+            } else if (entry.isVideo) {
+                repository.getMeta(entry.rel).getOrNull()?.let { meta ->
+                    meta.subtitles
+                        .filter { !it.bitmap }
+                        .forEach { track ->
+                            val subUrl = repository.client.buildSubtitleUrl(
+                                serverUrl,
+                                entry.rel,
+                                index = track.index,
+                            )
+                            val label = listOfNotNull(
+                                track.language?.takeIf { it.isNotBlank() && it != "und" },
+                                track.title?.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ").ifBlank { "Track ${track.ordinal + 1}" }
+                            subUris.add(Uri.parse(subUrl))
+                            subNames.add(label)
+                        }
+                }
+            }
 
-        if (siblingSrt != null) {
-            val subUrl = repository.client.buildSubtitleUrl(
-                serverUrl,
-                entry.rel,
-                srtRel = siblingSrt.rel,
+            output.playMedia(
+                streamUri,
+                playlistUris,
+                playlistNames,
+                entry.name,
+                entry.isAudio,
+                subUris,
+                subNames,
             )
-            subUris.add(Uri.parse(subUrl))
-            subNames.add(siblingSrt.name)
-        } else {
-            // Also add default embedded track endpoint
-            val embeddedSubUrl = repository.client.buildSubtitleUrl(
-                serverUrl,
-                entry.rel,
-                index = 0,
-            )
-            subUris.add(Uri.parse(embeddedSubUrl))
-            subNames.add("Track 1")
         }
-
-        output.playMedia(
-            streamUri,
-            playlistUris,
-            playlistNames,
-            entry.name,
-            entry.isAudio,
-            subUris,
-            subNames,
-        )
     }
 }

@@ -21,9 +21,12 @@ try {
 } catch (_) { /* first run */ }
 
 function save() {
+  const tmp = cfgPath + '.' + process.pid + '.tmp';
   try {
-    fs.writeFileSync(cfgPath, JSON.stringify(data, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, cfgPath);
   } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
     console.error('Failed to persist config:', e.message);
   }
 }

@@ -28,7 +28,7 @@ providers.gradleProperty("nextlibPath").orNull?.let { nextlibPath ->
     }
 }
 
-rootProject.name = "FilesFlex"
+rootProject.name = "FilesFlix"
 include(":app")
 include(":core:common")
 include(":core:data")

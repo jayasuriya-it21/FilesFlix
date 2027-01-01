@@ -1366,7 +1366,7 @@ svg { display: block; }
   }
   .card:focus-visible, .rowCard:focus-visible, .navlink:focus-visible, .heroPlay:focus-visible, .heroDetails:focus-visible {
     outline: 3px solid var(--accent);
-    box-shadow: 0 0 16px rgba(229, 9, 20, 0.6);
+    box-shadow: 0 0 16px rgba(237, 186, 107, 0.55);
     transform: scale(1.04);
   }
   #pBar { height: 48px; }
