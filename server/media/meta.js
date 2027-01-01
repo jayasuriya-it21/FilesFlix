@@ -25,13 +25,43 @@ function cacheKey(kind, absPath, mtimeMs, extra) {
 
 // In-flight deduplication to prevent redundant concurrent probes/jobs
 const probePromises = new Map();
+const subtitlePromises = new Map();
 const spritePromises = new Map();
 let spriteWorkerBusy = false;
 const spriteQueue = [];
 
+// Lightweight concurrency limiters for ffprobe and subtitle extraction
+function createLimiter(max) {
+  let active = 0;
+  const waiting = [];
+  return function run(fn) {
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        active++;
+        Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+          active--;
+          if (waiting.length > 0) waiting.shift()();
+        });
+      };
+      if (active < max) start();
+      else waiting.push(start);
+    });
+  };
+}
+const limitProbe = createLimiter(2);
+const limitSubtitle = createLimiter(2);
+
 // Memory cache for already-probed metadata to accelerate browse requests without disk I/O
 const memoryMetaCache = new Map();
 const MAX_MEM_CACHE = 500;
+
+function setMemCache(key, value) {
+  if (memoryMetaCache.has(key)) memoryMetaCache.delete(key);
+  while (memoryMetaCache.size >= MAX_MEM_CACHE) {
+    memoryMetaCache.delete(memoryMetaCache.keys().next().value);
+  }
+  memoryMetaCache.set(key, value);
+}
 
 // ---- ffprobe metadata -------------------------------------------------------
 
@@ -57,7 +87,8 @@ function isDolbyVision(s) {
     for (const [k, v] of Object.entries(s.tags)) {
       const kl = k.toLowerCase();
       const vl = String(v).toLowerCase();
-      if (kl.includes('dovi') || kl.includes('dolby') || vl.includes('dolby vision') || vl.includes('dovi')) {
+      if (kl.includes('dovi') || kl.includes('dolby_vision') || kl.includes('dolby vision') ||
+        vl.includes('dolby vision') || vl.includes('dovi')) {
         return true;
       }
     }
@@ -141,13 +172,13 @@ async function probe(absPath) {
     await ffmpeg.check();
   }
   if (!ffmpeg.available().ffprobe) return null;
-  const res = await ffmpeg.exec(ffmpeg.FFPROBE, [
+  const res = await limitProbe(() => ffmpeg.exec(ffmpeg.FFPROBE, [
     '-v', 'quiet',
     '-print_format', 'json',
     '-show_format',
     '-show_streams',
     absPath
-  ], 30000);
+  ], 30000));
   if (!res.ok) return null;
   try { return JSON.parse(res.stdout); } catch (_) { return null; }
 }
@@ -188,11 +219,7 @@ async function getCachedMeta(absPath, mtimeMs, size) {
     const raw = await fsp.readFile(cacheFile, 'utf8');
     const parsed = normalizeMeta(JSON.parse(raw));
     if (parsed) {
-      if (memoryMetaCache.size >= MAX_MEM_CACHE) {
-        const firstKey = memoryMetaCache.keys().next().value;
-        memoryMetaCache.delete(firstKey);
-      }
-      memoryMetaCache.set(memKey, parsed);
+      setMemCache(memKey, parsed);
     }
     return parsed;
   } catch (_) {
@@ -215,7 +242,7 @@ async function metaFor(absPath, mtimeMs, size) {
     const raw = await fsp.readFile(cacheFile, 'utf8');
     const parsed = normalizeMeta(JSON.parse(raw));
     if (parsed) {
-      memoryMetaCache.set(memKey, parsed);
+      setMemCache(memKey, parsed);
       return parsed;
     }
   } catch (_) { /* miss */ }
@@ -234,8 +261,6 @@ async function metaFor(absPath, mtimeMs, size) {
       const subtitles = [];
       let video = null;
       for (const s of streams) {
-        const labelParts = [s.lang || ''];
-        if (s.tags && s.tags.title) labelParts.push(s.tags.title);
         if (s.codec_type === 'audio') {
           audio.push({
             id: s.index,
@@ -284,7 +309,7 @@ async function metaFor(absPath, mtimeMs, size) {
         await fsp.writeFile(cacheFile, JSON.stringify(meta));
       } catch (_) { /* cache write is best-effort */ }
       const norm = normalizeMeta(meta);
-      memoryMetaCache.set(memKey, norm);
+      setMemCache(memKey, norm);
       return norm;
     } finally {
       probePromises.delete(inflightKey);
@@ -356,10 +381,10 @@ async function executeSpriteJob(absPath, mtimeMs, duration, meta, jsonPath, imgP
   return info;
 }
 
-async function spriteFor(absPath, mtimeMs, duration) {
+async function spriteFor(absPath, mtimeMs, duration, size = '') {
   if (!ffmpeg.available().ffmpeg) return null;
   if (!duration || !isFinite(duration) || duration <= 0) return null;
-  const meta = cacheKey('sprites', absPath, mtimeMs);
+  const meta = cacheKey('sprites', absPath, mtimeMs, size);
   const jsonPath = meta + '.json';
   const imgPath = meta + '.jpg';
 
@@ -406,37 +431,45 @@ async function spriteImage(key) {
 
 // ---- subtitle extraction ----------------------------------------------------
 
-async function buildSubtitle(absPath, mtimeMs, streamIndex, bitmap) {
+async function buildSubtitle(absPath, mtimeMs, streamIndex, bitmap, size = '') {
   if (bitmap) throw new Error('bitmap-subtitle');
-  const cacheFile = cacheKey('subs', absPath, mtimeMs, streamIndex) + '.vtt';
+  const cacheFile = cacheKey('subs', absPath, mtimeMs, `${size}|${streamIndex}`) + '.vtt';
   try { await fsp.access(cacheFile); return cacheFile; } catch (_) { /* regenerate */ }
 
-  const tmp = cacheFile + '.partial.vtt';
-  const args = [
-    '-v', 'error',
-    '-y', '-i', absPath,
-    '-map', '0:' + streamIndex,
-    '-f', 'webvtt',
-    tmp
-  ];
-  const res = await ffmpeg.exec(ffmpeg.FFMPEG, args, 45000);
-  if (!res.ok) {
-    try { await fsp.rm(tmp, { force: true }); } catch (_) { /* ignore */ }
-    throw new Error('subtitle-extract-failed');
+  if (subtitlePromises.has(cacheFile)) {
+    return subtitlePromises.get(cacheFile);
   }
-  try { await fsp.rename(tmp, cacheFile); } catch (_) {
-    try { await fsp.rm(tmp, { force: true }); } catch (_) { /* ignore */ }
-    throw new Error('subtitle-extract-failed');
-  }
-  return cacheFile;
+
+  const job = limitSubtitle(async () => {
+    try { await fsp.access(cacheFile); return cacheFile; } catch (_) { /* generate */ }
+    const tmp = `${cacheFile}.${crypto.randomBytes(4).toString('hex')}.partial.vtt`;
+    const args = [
+      '-v', 'error',
+      '-y', '-i', absPath,
+      '-map', '0:' + streamIndex,
+      '-f', 'webvtt',
+      tmp
+    ];
+    const res = await ffmpeg.exec(ffmpeg.FFMPEG, args, 45000);
+    if (!res.ok) {
+      try { await fsp.rm(tmp, { force: true }); } catch (_) { /* ignore */ }
+      throw new Error('subtitle-extract-failed');
+    }
+    try { await fsp.rename(tmp, cacheFile); } catch (_) {
+      try { await fsp.rm(tmp, { force: true }); } catch (_) { /* ignore */ }
+      throw new Error('subtitle-extract-failed');
+    }
+    return cacheFile;
+  }).finally(() => {
+    subtitlePromises.delete(cacheFile);
+  });
+
+  subtitlePromises.set(cacheFile, job);
+  return job;
 }
 
-async function subtitleFile(absPath, mtimeMs, streamIndex, bitmap) {
-  try {
-    return await buildSubtitle(absPath, mtimeMs, streamIndex, bitmap);
-  } catch (e) {
-    throw e;
-  }
+async function subtitleFile(absPath, mtimeMs, streamIndex, bitmap, size = '') {
+  return buildSubtitle(absPath, mtimeMs, streamIndex, bitmap, size);
 }
 
 function metaKeyFor(kind, absPath, mtimeMs, extra) {
@@ -448,6 +481,9 @@ module.exports = {
   getCachedMeta,
   cachedSourceFormats,
   extractSourceFormats,
+  isDolbyVision,
+  isHdr10Plus,
+  isHdr10,
   spriteFor,
   spriteImage,
   subtitleFile,

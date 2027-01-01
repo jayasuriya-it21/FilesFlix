@@ -305,8 +305,10 @@
       try { activeAbortController.abort(); } catch (_) {}
       activeAbortController = null;
     }
-    if (session && session.mode === 'hls' && session.key && !keepSession) {
-      const stopKey = session.key;
+    const prevSession = session;
+    session = null;
+    if (prevSession && prevSession.mode === 'hls' && prevSession.key && !keepSession) {
+      const stopKey = prevSession.key;
       fetch('/api/hls/' + enc(stopKey) + '/stop', { method: 'POST', keepalive: true }).catch(() => {});
     }
     if (hlsInstance) {
@@ -355,15 +357,27 @@
     }
 
     let data = null;
+    let prepareErr = null;
     try {
       const sParam = (typeof startPos === 'number' && startPos > 0) ? `&start=${Math.floor(startPos)}` : '';
       const res = await fetch(`/api/hls/prepare?path=${enc(entry.rel)}&audio=${currentAudioTrack}${sParam}`, { signal });
-      if (res.ok) data = await res.json();
+      if (res.ok) {
+        data = await res.json();
+      } else {
+        const body = await res.json().catch(() => ({}));
+        prepareErr = body && body.error ? body.error : ('Playback prepare failed (HTTP ' + res.status + ')');
+      }
     } catch (_) {
       if (signal.aborted || currentGen !== loadGen) return;
     }
 
     if (currentGen !== loadGen || current !== entry) return; // closed or superseded
+
+    if (prepareErr && typeof showError === 'function') {
+      spinner.classList.remove('on');
+      showError(prepareErr);
+      return;
+    }
 
     if (data && data.mode === 'hls' && data.key) {
       session = {
@@ -473,7 +487,7 @@
       startPosition: 0,
       startFragPrefetch: true,
       progressive: true,
-      lowLatencyMode: true,
+      lowLatencyMode: false,
       maxBufferLength: 30,
       maxMaxBufferLength: 60,
       backBufferLength: 30,
@@ -482,9 +496,12 @@
     });
 
     hlsInstance.on(Hls.Events.ERROR, onHlsError);
+    hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (currentGen !== loadGen || current !== entry) return;
+      if (!keepPaused) tryPlay();
+    });
     hlsInstance.loadSource(url);
     hlsInstance.attachMedia(video);
-    if (!keepPaused) tryPlay();
   }
 
   function onHlsError(_evt, data) {
@@ -891,9 +908,7 @@
     const base = entry.name.replace(/\.[^.]+$/, '').toLowerCase();
     for (const e of (entry.folderEntries || window.__lastEntries || [])) {
       if (e.dir || e.cat !== 'subtitle') continue;
-      if (/\.vtt$/i.test(e.name)) {
-        opts.push({ value: 'srt:' + (dirRel ? dirRel + '/' : '') + e.name, label: e.name.replace(/\.[^.]+$/, '') + ' (external)' });
-      } else if (/\.srt$/i.test(e.name)) {
+      if (/\.(srt|vtt)$/i.test(e.name)) {
         const stem = e.name.replace(/\.[^.]+$/, '').toLowerCase();
         if (stem === base || stem.startsWith(base + '.')) {
           opts.push({ value: 'srt:' + (dirRel ? dirRel + '/' : '') + e.name, label: e.name.replace(/\.[^.]+$/, '') + ' (external)' });
@@ -1103,9 +1118,12 @@
     pMenu.appendChild(menuSep());
     pMenu.appendChild(menuLabel('Quality'));
     if (session && session.mode === 'hls') {
-      pMenu.appendChild(menuInfo(session.engine === 'transcode'
+      const qLabel = session.engine === 'transcode'
         ? 'Auto · optimized (HLS re-encode)'
-        : 'Auto · remux (HLS, no re-encode)'));
+        : (session.engine === 'audio-transcode'
+          ? 'Auto · video copy + AAC audio (HLS)'
+          : 'Auto · remux (HLS, no re-encode)');
+      pMenu.appendChild(menuInfo(qLabel));
     } else {
       pMenu.appendChild(menuInfo('Auto · direct stream'));
     }
@@ -1381,8 +1399,9 @@
     if (ev.target.closest(INTERACTIVE)) return;
     if (Date.now() - lastMenuCloseAt < 250) return; // this click just closed a menu
     if (ev.pointerType === 'mouse') {
+      const wasPaused = video.paused;
       togglePlay();
-      showTapGlyph(video.paused ? 'play' : 'pause');
+      showTapGlyph(wasPaused ? 'play' : 'pause');
       wakeControls();
     } else {
       touchTap(ev);
@@ -1482,7 +1501,7 @@
     if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
     if (ev.key === 'Home' || ev.key === 'End' || ev.key === 'BrowserHome') return;
     if (locked) {
-      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); setLocked(false); }
+      if (ev.key === 'Escape' || ev.key === 'BrowserBack') { ev.preventDefault(); ev.stopPropagation(); setLocked(false); }
       else if (ev.key !== 'Enter' && ev.key !== ' ') { ev.preventDefault(); pUnlock.focus(); }
       return;
     }
@@ -1498,7 +1517,7 @@
       }
       return;
     }
-    if (ev.key === 'Escape') {
+    if (ev.key === 'Escape' || ev.key === 'BrowserBack') {
       ev.preventDefault(); ev.stopPropagation();
       if (menuOpen) closeMenu(true);
       else if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen();
@@ -1514,7 +1533,7 @@
 
     const k = ev.key;
     if (menuOpen) {
-      if (k === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMenu(true); }
+      if (k === 'Escape' || k === 'BrowserBack') { ev.preventDefault(); ev.stopPropagation(); closeMenu(true); }
       return; // arrow keys are handled by the menu itself
     }
     if (ev.target === shell && (k === 'ArrowDown' || k === 'ArrowUp')) {
@@ -1530,7 +1549,12 @@
       return;
     }
     if (k === ' ' && tag === 'BUTTON') return;
-    if (k === ' ' || k === 'MediaPlayPause' || k === 'k' || (k === 'Enter' && ev.target === shell)) { ev.preventDefault(); ev.stopPropagation(); togglePlay(); showTapGlyph(video.paused ? 'play' : 'pause'); }
+    if (k === ' ' || k === 'MediaPlayPause' || k === 'k' || (k === 'Enter' && ev.target === shell)) {
+      ev.preventDefault(); ev.stopPropagation();
+      const wasPaused = video.paused;
+      togglePlay();
+      showTapGlyph(wasPaused ? 'play' : 'pause');
+    }
     else if (k === 'MediaPlay') { ev.preventDefault(); tryPlay(); }
     else if (k === 'MediaPause') { ev.preventDefault(); video.pause(); }
     else if (k === 'MediaRewind') { ev.preventDefault(); seekBy(-10); }
@@ -1544,7 +1568,10 @@
     else if (k === 'p' || k === 'P') playSibling(-1);
     else if (k === 'n' || k === 'N') playSibling(1);
     else if (k === 'r' || k === 'R') pRepeat.click();
-    else if ((k === 'q' || k === 'Q') && !pQueue.hidden) openQueueMenu();
+    else if ((k === 'q' || k === 'Q') && !pQueue.hidden) {
+      if (menuOpen && menuTrigger === pQueue) closeMenu(true);
+      else { closeMenu(false); openQueueMenu(); }
+    }
     else if (k === 'c' || k === 'C') {
       if (!pCC.hidden) {
         if (menuOpen && menuTrigger === pCC) closeMenu(true);

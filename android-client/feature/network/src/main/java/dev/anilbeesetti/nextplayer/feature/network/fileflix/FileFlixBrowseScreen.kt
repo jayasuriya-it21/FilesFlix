@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,7 +46,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import dev.anilbeesetti.nextplayer.core.common.Utils
-import dev.anilbeesetti.nextplayer.core.common.extensions.isTelevision
 import dev.anilbeesetti.nextplayer.core.ui.R
 import dev.anilbeesetti.nextplayer.core.ui.components.LocalNavigationBottomPadding
 import dev.anilbeesetti.nextplayer.core.ui.components.NextOutlinedTextField
@@ -73,8 +71,6 @@ internal fun FileFlixBrowseScreenContent(
     state: FileFlixBrowseUiState,
     onAction: (FileFlixBrowseAction) -> Unit,
 ) {
-    val context = LocalContext.current
-    val isTv = remember { context.isTelevision }
     val navigationBottomPadding = LocalNavigationBottomPadding.current
 
     val title = when {
@@ -184,7 +180,7 @@ internal fun FileFlixBrowseScreenContent(
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .tvFocusRing(),
+                            .tvFocusRing(shape = RoundedCornerShape(4.dp)),
                     )
                 }
             }
@@ -212,7 +208,7 @@ internal fun FileFlixBrowseScreenContent(
                             },
                             label = { Text(text = crumb.name) },
                             enabled = !isLast,
-                            modifier = Modifier.tvFocusRing(),
+                            modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(8.dp)),
                         )
                     }
                 }
@@ -266,10 +262,13 @@ internal fun FileFlixBrowseScreenContent(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (state.isSearching) {
-                                    stringResource(R.string.no_results_found)
-                                } else {
-                                    stringResource(R.string.fileflix_no_media)
+                                text = when {
+                                    state.isSearching && state.searchQuery.isBlank() ->
+                                        stringResource(R.string.fileflix_search_hint)
+                                    state.isSearching ->
+                                        stringResource(R.string.no_results_found)
+                                    else ->
+                                        stringResource(R.string.fileflix_no_media)
                                 },
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -429,7 +428,7 @@ private fun FileFlixEntryRow(
         onClick = onClick,
         isFirstItem = isFirstItem,
         isLastItem = isLastItem,
-        modifier = Modifier.tvFocusRing(),
+        modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(12.dp)),
         leadingContent = {
             if (entry.isDirectory) {
                 Box(
@@ -446,9 +445,11 @@ private fun FileFlixEntryRow(
                     )
                 }
             } else if (entry.isVideo) {
-                val thumbUrl = "$serverUrl/api/thumb?path=${android.net.Uri.encode(
-                    entry.rel,
-                )}&mt=${entry.mtimeMs}"
+                val thumbUrl = remember(serverUrl, entry.rel, entry.mtimeMs) {
+                    val root = FileFlixClient.normalizeUrl(serverUrl)
+                    val mtParam = if (entry.mtimeMs > 0) "&mt=${entry.mtimeMs}" else ""
+                    "$root/api/thumb?path=${FileFlixClient.urlEncode(entry.rel)}$mtParam"
+                }
                 Box(
                     modifier = Modifier
                         .size(
@@ -483,7 +484,7 @@ private fun FileFlixEntryRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = NextIcons.Audio,
+                        imageVector = if (entry.isAudio) NextIcons.Audio else NextIcons.FileOpen,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onTertiaryContainer,
                     )

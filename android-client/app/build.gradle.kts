@@ -59,14 +59,7 @@ android {
         }
     }
 
-    signingConfigs {
-        getByName("debug") {
-            storeFile = file("${project.rootDir}/app/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-    }
+    // Uses the standard Android debug keystore (~/.android/debug.keystore) so fresh clones build cleanly.
 
     splits {
         abi {

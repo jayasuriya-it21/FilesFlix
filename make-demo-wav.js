@@ -20,5 +20,6 @@ for (let i = 0; i < n; i++) {
 }
 
 const out = path.join(__dirname, 'demo-library', 'Tone.wav');
+fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, buf);
 console.log('WAV written:', out, buf.length, 'bytes');

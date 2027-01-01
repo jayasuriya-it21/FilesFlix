@@ -20,11 +20,10 @@ const path = require('path');
 const fs = require('fs');
 const fsp = require('fs').promises;
 const crypto = require('crypto');
-const { spawn, execSync } = require('child_process');
+const { spawn } = require('child_process');
 
 const config = require('../config');
 const ffmpeg = require('./ffmpeg');
-const metaMod = require('./meta');
 const logger = require('../logger');
 
 const INITIAL_SEG_SECONDS = 2;
@@ -39,27 +38,36 @@ const NATIVE_EXT = new Set([
   'mp4', 'm4v', 'mov', 'm4a', 'webm', 'mp3', 'ogg', 'opus', 'wav', 'flac'
 ]);
 
-// Detect hardware acceleration availability once on startup
+// Detect hardware acceleration availability asynchronously via argv exec (no shell).
 let hasNvenc = null;
-function checkNvenc() {
+let nvencProbePromise = null;
+async function checkNvenc() {
   if (hasNvenc !== null) return hasNvenc;
-  try {
-    const out = execSync(`"${ffmpeg.FFMPEG}" -encoders`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
-    hasNvenc = out.includes('h264_nvenc');
-  } catch (_) {
-    hasNvenc = false;
+  if (!nvencProbePromise) {
+    nvencProbePromise = ffmpeg.exec(ffmpeg.FFMPEG, ['-encoders'], 5000)
+      .then((res) => {
+        hasNvenc = res.ok && String(res.stdout || '').includes('h264_nvenc');
+        return hasNvenc;
+      })
+      .catch(() => {
+        hasNvenc = false;
+        return false;
+      })
+      .finally(() => {
+        nvencProbePromise = null;
+      });
   }
-  return hasNvenc;
+  return nvencProbePromise;
 }
 
 // key -> { key, dir, abs, engine, audioIndex, startSec, proc, startedAt, lastAccess, done }
 const sessions = new Map();
+const pendingSessions = new Map();
 let reaper = null;
 
 function killProc(proc) {
   if (!proc) return;
   try { proc.kill('SIGKILL'); } catch (_) {}
-  try { proc.kill(); } catch (_) {}
 }
 
 function resolveAudioStream(info, requestedAudio) {
@@ -164,7 +172,7 @@ async function wipe(dir) {
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
-function argvFor(abs, engine, dir, audioIndex = 0, hasAudio = true, videoWidth = null, startSec = 0) {
+function argvFor(abs, engine, dir, audioIndex = 0, hasAudio = true, videoWidth = null, startSec = 0, useNvenc = false) {
   const base = [
     '-hide_banner', '-loglevel', 'error'
   ];
@@ -211,12 +219,10 @@ function argvFor(abs, engine, dir, audioIndex = 0, hasAudio = true, videoWidth =
     }
     base.push('-max_muxing_queue_size', '1024');
   } else {
-    // Full transcode with Hardware Acceleration if available
-    const nvenc = checkNvenc();
     // Cap resolution to 1080p if video is larger (e.g. 4K) to avoid burning GPU/CPU and dropping frames
     const scaleFilter = (videoWidth && videoWidth > 1920) ? ['-vf', 'scale=1920:-2'] : [];
 
-    if (nvenc) {
+    if (useNvenc) {
       base.push(
         ...scaleFilter,
         '-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq',
@@ -243,56 +249,8 @@ function argvFor(abs, engine, dir, audioIndex = 0, hasAudio = true, videoWidth =
   return base;
 }
 
-/** Create or attach to an HLS session; returns { key, dir, engine, audioIndex, startSec, done }. */
-async function ensureSession(absPath, mtimeMs, size, engine, audioIndex = 0, videoWidth = null, hasAudio = true, startSec = 0) {
-  const ss = Math.floor(Math.max(0, Number(startSec) || 0));
-  const key = keyFor(absPath, mtimeMs, size, engine, audioIndex, ss);
-  const dir = config.cacheDir('hls', key);
-  let s = sessions.get(key);
-
-  if (s && s.proc) {
-    s.lastAccess = Date.now();
-    return s;
-  }
-
-  // Terminate any previous active encoding session for this SAME file to bound CPU and prevent runaway jobs
-  for (const [k, old] of sessions) {
-    if (old.abs === absPath && old.key !== key && old.proc) {
-      killProc(old.proc);
-      old.proc = null;
-      if (!old.done) wipe(old.dir).catch(() => {});
-    }
-  }
-
-  // Also bound total active transcoding/remux sessions server-wide to prevent CPU starvation
-  let activeCount = 0;
-  for (const [k, other] of sessions) {
-    if (other.proc && k !== key) {
-      activeCount++;
-      if (activeCount >= 2) {
-        killProc(other.proc);
-        other.proc = null;
-        if (!other.done) wipe(other.dir).catch(() => {});
-      }
-    }
-  }
-
-  await fsp.mkdir(dir, { recursive: true });
-  if (await hasEndlist(dir)) {
-    // Fully encoded previously — serve from disk forever.
-    if (s) { s.done = true; s.lastAccess = Date.now(); return s; }
-    s = { key, dir, abs: absPath, engine, audioIndex, startSec: ss, proc: null, done: true, lastAccess: Date.now() };
-    sessions.set(key, s);
-    return s;
-  }
-
-  if (await fsp.stat(path.join(dir, 'master.m3u8')).then(() => true, () => false)) {
-    // Stale partial output from a killed encoder — start fresh.
-    await wipe(dir);
-    await fsp.mkdir(dir, { recursive: true });
-  }
-
-  const proc = spawn(ffmpeg.FFMPEG, argvFor(absPath, engine, dir, audioIndex, hasAudio, videoWidth, ss), {
+function spawnEncoder(key, dir, absPath, engine, audioIndex, videoWidth, hasAudio, ss, useNvenc) {
+  const proc = spawn(ffmpeg.FFMPEG, argvFor(absPath, engine, dir, audioIndex, hasAudio, videoWidth, ss, useNvenc), {
     cwd: dir,
     windowsHide: true,
     stdio: ['ignore', 'ignore', 'pipe']
@@ -309,28 +267,103 @@ async function ensureSession(absPath, mtimeMs, size, engine, audioIndex = 0, vid
       cur.proc = null;
       cur.done = await hasEndlist(dir);
       if (!cur.done && code !== null) {
+        if (useNvenc && /nvenc|cuda|nvcuda|no capable devices|cannot load libnvidia/i.test(errTail)) {
+          // Disable NVENC after runtime failure and transparently retry with libx264.
+          hasNvenc = false;
+          logger.log('hls_nvenc_fallback', { key, err: errTail.slice(-200) });
+          await wipe(dir);
+          await fsp.mkdir(dir, { recursive: true });
+          const fallbackProc = spawnEncoder(key, dir, absPath, engine, audioIndex, videoWidth, hasAudio, ss, false);
+          cur.proc = fallbackProc;
+          return;
+        }
         logger.log('hls_failed', { key, engine, audioIndex, startSec: ss, code, err: errTail.slice(-300) });
       }
     }
   });
 
   proc.on('error', () => {});
+  return proc;
+}
 
-  s = {
-    key,
-    dir,
-    abs: absPath,
-    engine,
-    audioIndex,
-    startSec: ss,
-    proc,
-    startedAt: Date.now(),
-    lastAccess: Date.now(),
-    done: false
-  };
-  sessions.set(key, s);
-  logger.log('hls_start', { engine, audioIndex, startSec: ss, key });
-  return s;
+/** Create or attach to an HLS session; returns { key, dir, engine, audioIndex, startSec, done }. */
+async function ensureSession(absPath, mtimeMs, size, engine, audioIndex = 0, videoWidth = null, hasAudio = true, startSec = 0) {
+  const ss = Math.floor(Math.max(0, Number(startSec) || 0));
+  const key = keyFor(absPath, mtimeMs, size, engine, audioIndex, ss);
+  const dir = config.cacheDir('hls', key);
+  let s = sessions.get(key);
+
+  if (s && s.proc) {
+    s.lastAccess = Date.now();
+    return s;
+  }
+  if (pendingSessions.has(key)) {
+    return pendingSessions.get(key);
+  }
+
+  const job = (async () => {
+    await fsp.mkdir(dir, { recursive: true });
+    // Check completed disk cache BEFORE evicting any other active encoders.
+    if (await hasEndlist(dir)) {
+      if (s) { s.done = true; s.lastAccess = Date.now(); return s; }
+      s = { key, dir, abs: absPath, engine, audioIndex, startSec: ss, proc: null, done: true, lastAccess: Date.now() };
+      sessions.set(key, s);
+      return s;
+    }
+
+    // Terminate any previous active encoding session for this SAME file to bound CPU and prevent runaway jobs
+    for (const [k, old] of sessions) {
+      if (old.abs === absPath && k !== key && old.proc) {
+        killProc(old.proc);
+        old.proc = null;
+        if (!old.done) wipe(old.dir).catch(() => {});
+      }
+    }
+
+    // Also bound total active transcoding/remux sessions server-wide to prevent CPU starvation
+    const activeOthers = [];
+    for (const [k, other] of sessions) {
+      if (other.proc && k !== key) activeOthers.push(other);
+    }
+    if (activeOthers.length >= 2) {
+      activeOthers.sort((a, b) => a.lastAccess - b.lastAccess);
+      for (const victim of activeOthers.slice(0, activeOthers.length - 1)) {
+        killProc(victim.proc);
+        victim.proc = null;
+        if (!victim.done) wipe(victim.dir).catch(() => {});
+      }
+    }
+
+    if (await fsp.stat(path.join(dir, 'master.m3u8')).then(() => true, () => false)) {
+      // Stale partial output from a killed encoder — start fresh.
+      await wipe(dir);
+      await fsp.mkdir(dir, { recursive: true });
+    }
+
+    const useNvenc = engine === 'transcode' ? await checkNvenc() : false;
+    const proc = spawnEncoder(key, dir, absPath, engine, audioIndex, videoWidth, hasAudio, ss, useNvenc);
+
+    s = {
+      key,
+      dir,
+      abs: absPath,
+      engine,
+      audioIndex,
+      startSec: ss,
+      proc,
+      startedAt: Date.now(),
+      lastAccess: Date.now(),
+      done: false
+    };
+    sessions.set(key, s);
+    logger.log('hls_start', { engine, audioIndex, startSec: ss, key });
+    return s;
+  })().finally(() => {
+    pendingSessions.delete(key);
+  });
+
+  pendingSessions.set(key, job);
+  return job;
 }
 
 function stopSession(key) {
@@ -344,6 +377,19 @@ function stopSession(key) {
     return true;
   }
   return false;
+}
+
+function stopAll() {
+  for (const [, s] of sessions) {
+    if (s.proc) {
+      killProc(s.proc);
+      s.proc = null;
+    }
+  }
+  if (reaper) {
+    clearInterval(reaper);
+    reaper = null;
+  }
 }
 
 function getSession(key) {
@@ -360,7 +406,10 @@ async function reap() {
     if (s.proc && now - s.lastAccess > IDLE_KILL_MS) {
       killProc(s.proc);
       s.proc = null;
-      if (!s.done) await wipe(s.dir);
+      if (!s.done) {
+        await wipe(s.dir);
+        sessions.delete(key);
+      }
     }
   }
 
@@ -370,10 +419,12 @@ async function reap() {
       .filter((d) => d.isDirectory());
     if (dirs.length > MAX_SESSION_DIRS) {
       const stats = await Promise.all(dirs.map(async (d) => {
+        const s = sessions.get(d.name);
         const st = await fsp.stat(path.join(root, d.name)).catch(() => null);
-        return { name: d.name, mtimeMs: st ? st.mtimeMs : 0, busy: sessions.get(d.name)?.proc };
+        const lastUsed = s && s.lastAccess ? s.lastAccess : (st ? st.mtimeMs : 0);
+        return { name: d.name, lastUsed, busy: s?.proc };
       }));
-      stats.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      stats.sort((a, b) => a.lastUsed - b.lastUsed);
       for (const v of stats.slice(0, dirs.length - MAX_SESSION_DIRS)) {
         if (v.busy) continue;
         await wipe(path.join(root, v.name));
@@ -394,20 +445,28 @@ async function servePlaylist(res, key) {
   const s = getSession(key);
   if (!s) return false;
 
+  let aborted = false;
+  const onClose = () => { aborted = true; };
+  res.on('close', onClose);
+
   let raw = null;
   const initFile = path.join(s.dir, 'init.mp4');
   const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    try {
-      raw = await fsp.readFile(playlistPath(s.dir), 'utf8');
-      const st = await fsp.stat(initFile);
-      // Wait until init.mp4 is non-empty AND playlist has at least one segment or has completed.
-      // Serving a playlist with >=1 segment prevents Hls.js from stalling on an empty manifest.
-      if (raw && (raw.includes('seg_') || raw.includes('#EXT-X-ENDLIST')) && st.size > 0) break;
-    } catch (_) {}
-    await new Promise((r) => setTimeout(r, 20));
+  try {
+    while (Date.now() < deadline && !aborted) {
+      try {
+        raw = await fsp.readFile(playlistPath(s.dir), 'utf8');
+        const st = await fsp.stat(initFile);
+        // Wait until init.mp4 is non-empty AND playlist has at least one segment or has completed.
+        // Serving a playlist with >=1 segment prevents Hls.js from stalling on an empty manifest.
+        if (raw && (raw.includes('seg_') || raw.includes('#EXT-X-ENDLIST')) && st.size > 0) break;
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    res.off('close', onClose);
   }
-  if (!raw) return false;
+  if (aborted || !raw) return false;
 
   const rewritten = raw
     .replace(/URI="init\.mp4"/g, `URI="/api/hls/${key}/seg/init.mp4"`)
@@ -425,22 +484,40 @@ async function serveSegment(res, key, segName) {
   if (!s) return false;
   if (!/^(init\.mp4|seg_\d+\.m4s)$/.test(segName)) return false;
 
+  let aborted = false;
+  const onClose = () => { aborted = true; };
+  res.on('close', onClose);
+
   const target = path.join(s.dir, segName);
   const deadline = Date.now() + 4000;
   let ready = false;
-  while (Date.now() < deadline) {
-    try {
-      const st = await fsp.stat(target);
-      if (st.size > 0) { ready = true; break; }
-    } catch (_) {}
-    await new Promise((r) => setTimeout(r, 20));
+  try {
+    while (Date.now() < deadline && !aborted) {
+      try {
+        const st = await fsp.stat(target);
+        if (st.size > 0) { ready = true; break; }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    res.off('close', onClose);
   }
-  if (!ready) return false;
+  if (aborted || !ready) return false;
 
   const isInit = segName === 'init.mp4';
   res.setHeader('Content-Type', isInit ? 'video/mp4' : 'video/iso.segment');
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  fs.createReadStream(target).pipe(res);
+  const nodeStream = fs.createReadStream(target, { autoClose: true });
+  const cleanup = () => {
+    if (!res.writableEnded) nodeStream.destroy();
+  };
+  res.on('close', cleanup);
+  nodeStream.on('error', () => {
+    res.off('close', cleanup);
+    if (!res.headersSent) res.status(404).end();
+    else if (!res.writableEnded) res.destroy();
+  });
+  nodeStream.pipe(res);
   return true;
 }
 
@@ -448,6 +525,7 @@ module.exports = {
   plan,
   ensureSession,
   stopSession,
+  stopAll,
   getSession,
   startReaper,
   servePlaylist,

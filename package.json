@@ -5,7 +5,9 @@
   "main": "server/index.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "check": "node --check server/index.js && node --check server/api.js && node --check server/auth.js && node --check server/config.js && node --check server/logger.js && node --check server/paths.js && node --check server/system.js && node --check server/routes/browse.js && node --check server/routes/host.js && node --check server/routes/stream.js && node --check server/media/cache.js && node --check server/media/ffmpeg.js && node --check server/media/hls.js && node --check server/media/meta.js && node --check server/media/poster.js && node --check server/media/thumbs.js && node --check server/media/types.js && node --check public/js/app.js && node --check public/js/host.js && node --check public/js/player.js",
+    "test": "node test-home-regressions.js && node test-player-request.js && node test-web-player.js && node test-dolby-and-seek.js"
   },
   "engines": {
     "node": ">=18.15.0"

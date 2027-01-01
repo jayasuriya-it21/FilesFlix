@@ -1,13 +1,13 @@
 package dev.anilbeesetti.nextplayer.feature.network.fileflix
 
 import java.io.IOException
-import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.koin.core.annotation.Single
@@ -20,7 +20,7 @@ class FileFlixClient(
             TimeUnit.SECONDS,
         )
         .readTimeout(
-            15,
+            35,
             TimeUnit.SECONDS,
         )
         .build(),
@@ -42,51 +42,54 @@ class FileFlixClient(
         fun normalizeUrl(raw: String): String {
             var url = raw.trim()
             if (url.isEmpty()) return ""
-            if (!url.startsWith(
-                    "http://",
-                    ignoreCase = true,
-                ) &&
-                !url.startsWith(
-                    "https://",
-                    ignoreCase = true,
-                )
-            ) {
+            val hasScheme = url.contains("://")
+            if (hasScheme) {
+                val scheme = url.substringBefore("://").lowercase()
+                if (scheme != "http" && scheme != "https") {
+                    return url.trimEnd('/')
+                }
+            } else {
                 url = "http://$url"
             }
-            return url.trimEnd('/')
+            val parsed = url.toHttpUrlOrNull() ?: return url.trimEnd('/')
+            return parsed.newBuilder()
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+                .trimEnd('/')
         }
 
         fun isValidUrl(raw: String): Boolean {
             val normalized = normalizeUrl(raw)
-            return try {
-                val uri = URI(normalized)
-                (
-                    uri.scheme.equals(
-                        "http",
-                        ignoreCase = true,
-                    ) ||
-                        uri.scheme.equals(
-                            "https",
-                            ignoreCase = true,
-                        )
-                    ) &&
-                    !uri.host.isNullOrBlank()
-            } catch (_: Exception) {
-                false
-            }
+            if (normalized.isEmpty()) return false
+            val parsed = normalized.toHttpUrlOrNull() ?: return false
+            return (parsed.scheme == "http" || parsed.scheme == "https") && parsed.host.isNotBlank()
+        }
+    }
+
+    private fun buildRequest(baseUrl: String, endpoint: String): Result<Request> {
+        val root = normalizeUrl(baseUrl)
+        if (!isValidUrl(root)) {
+            return Result.failure(IllegalArgumentException("Invalid URL format"))
+        }
+        return try {
+            Result.success(
+                Request.Builder()
+                    .url("$root$endpoint")
+                    .get()
+                    .build(),
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     suspend fun validateServer(baseUrl: String): Result<FileFlixConfigResponse> =
         withContext(Dispatchers.IO) {
-            val root = normalizeUrl(baseUrl)
-            if (!isValidUrl(root)) {
-                return@withContext Result.failure(IllegalArgumentException("Invalid URL format"))
+            val request = buildRequest(baseUrl, "/api/config").getOrElse {
+                return@withContext Result.failure(it)
             }
-            val request = Request.Builder()
-                .url("$root/api/config")
-                .get()
-                .build()
             try {
                 okHttpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
@@ -105,13 +108,11 @@ class FileFlixClient(
 
     suspend fun browse(baseUrl: String, dir: String = ""): Result<FileFlixBrowseResponse> =
         withContext(Dispatchers.IO) {
-            val root = normalizeUrl(baseUrl)
             val encodedDir = urlEncode(dir)
-            val url = if (dir.isEmpty()) "$root/api/browse" else "$root/api/browse?dir=$encodedDir"
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .build()
+            val endpoint = if (dir.isEmpty()) "/api/browse" else "/api/browse?dir=$encodedDir"
+            val request = buildRequest(baseUrl, endpoint).getOrElse {
+                return@withContext Result.failure(it)
+            }
             try {
                 okHttpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
@@ -130,13 +131,10 @@ class FileFlixClient(
 
     suspend fun search(baseUrl: String, query: String): Result<FileFlixSearchResponse> =
         withContext(Dispatchers.IO) {
-            val root = normalizeUrl(baseUrl)
             val encodedQ = urlEncode(query.trim())
-            val url = "$root/api/search?q=$encodedQ"
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .build()
+            val request = buildRequest(baseUrl, "/api/search?q=$encodedQ").getOrElse {
+                return@withContext Result.failure(it)
+            }
             try {
                 okHttpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
@@ -155,13 +153,10 @@ class FileFlixClient(
 
     suspend fun getMeta(baseUrl: String, path: String): Result<FileFlixMetaResponse> =
         withContext(Dispatchers.IO) {
-            val root = normalizeUrl(baseUrl)
             val encodedPath = urlEncode(path)
-            val url = "$root/api/meta?path=$encodedPath"
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .build()
+            val request = buildRequest(baseUrl, "/api/meta?path=$encodedPath").getOrElse {
+                return@withContext Result.failure(it)
+            }
             try {
                 okHttpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
@@ -180,13 +175,10 @@ class FileFlixClient(
 
     suspend fun getPoster(baseUrl: String, name: String): Result<FileFlixPosterResponse> =
         withContext(Dispatchers.IO) {
-            val root = normalizeUrl(baseUrl)
             val encodedName = urlEncode(name)
-            val url = "$root/api/poster?name=$encodedName"
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .build()
+            val request = buildRequest(baseUrl, "/api/poster?name=$encodedName").getOrElse {
+                return@withContext Result.failure(it)
+            }
             try {
                 okHttpClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {

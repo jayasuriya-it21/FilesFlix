@@ -4,7 +4,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class FileFlixConfigResponse(val hasMedia: Boolean = false, val rootName: String = "")
+data class FileFlixConfigResponse(
+    val hasMedia: Boolean,
+    val rootName: String = "",
+)
 
 @Serializable
 data class FileFlixBreadcrumb(val name: String, val rel: String)
@@ -12,7 +15,7 @@ data class FileFlixBreadcrumb(val name: String, val rel: String)
 @Serializable
 data class FileFlixEntry(
     val name: String,
-    val dir: Boolean,
+    val dir: Boolean = false,
     val rel: String,
     val cat: String = "",
     val size: Long = 0,
@@ -40,16 +43,22 @@ data class FileFlixSearchResponse(
 
 @Serializable
 data class FileFlixSubtitleTrack(
+    val id: Int = 0,
     val index: Int = 0,
+    val ordinal: Int = 0,
+    @SerialName("lang")
     val language: String? = null,
     val title: String? = null,
     val codec: String? = null,
+    val bitmap: Boolean = false,
 )
 
 @Serializable
 data class FileFlixMetaResponse(
     val available: Boolean = false,
+    val container: String? = null,
     val duration: Double? = null,
+    @SerialName("subtitleStreams")
     val subtitles: List<FileFlixSubtitleTrack> = emptyList(),
     val sourceFormats: List<String> = emptyList(),
 )

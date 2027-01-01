@@ -102,12 +102,39 @@ async function testDolbyAndSeek() {
   });
   assert.deepStrictEqual(hdr10Formats, ['HDR10'], 'Static PQ/BT.2020 video must be labelled HDR10');
 
+  // --- 1b. Verify real isDolbyVision / isHdr10Plus / isHdr10 detectors ---
+  assert.strictEqual(meta.isDolbyVision(mockDoviSideData.streams[0]), true, 'DOVI side_data must detect Dolby Vision');
+  assert.strictEqual(
+    meta.isDolbyVision({ codec_name: 'h264', tags: { comment: 'Audio is Dolby Digital', dolby_note: 'not vision' } }),
+    false,
+    'Unrelated Dolby tag keys must not falsely claim Dolby Vision'
+  );
+  assert.strictEqual(
+    meta.isHdr10Plus({ side_data_list: [{ side_data_type: 'SMPTE ST 2094-40 HDR10+ metadata' }] }),
+    true,
+    'SMPTE2094-40 side_data must detect HDR10+'
+  );
+  assert.strictEqual(
+    meta.isHdr10({ color_transfer: 'smpte2084', color_primaries: 'bt2020' }),
+    true,
+    'PQ + BT.2020 must detect HDR10'
+  );
+  console.log('  PASS: real Dolby Vision / HDR10+ / HDR10 detectors verified');
+
   // --- 3. Probe real file (Annabelle MKV if present, or demo MP4) ---
   console.log('\nTest 3: Testing with actual media library file...');
   const multiAudioFile = 'E:\\Videos\\Hollywood\\Anand\\Annabelle Comes Home (2019).mkv';
   const hasAnnabelle = fs.existsSync(multiAudioFile);
-  const targetFile = hasAnnabelle ? multiAudioFile : path.resolve('demo-library/Videos/demo.mp4');
+  const demoFile = path.resolve('demo-library/Videos/demo.mp4');
+  const hasDemo = fs.existsSync(demoFile);
 
+  if (!hasAnnabelle && !hasDemo) {
+    console.log('  SKIP: no local sample media file found (expected on clean checkout/CI).');
+    console.log('\n=== ALL PORTABLE DOLBY & HDR TESTS PASSED ===\n');
+    return;
+  }
+
+  const targetFile = hasAnnabelle ? multiAudioFile : demoFile;
   const st = fs.statSync(targetFile);
   const info = await meta.metaFor(targetFile, st.mtimeMs, st.size);
   assert(info && info.video, 'Metadata must exist');
@@ -148,6 +175,7 @@ async function testDolbyAndSeek() {
     });
   }
 
+  let prepKey = null;
   try {
     const browseRes = await httpGet('/api/browse');
     assert.strictEqual(browseRes.status, 200);
@@ -182,6 +210,7 @@ async function testDolbyAndSeek() {
       const prepRes = await httpGet('/api/hls/prepare?path=' + encodeURIComponent('Hollywood/Anand/Annabelle Comes Home (2019).mkv') + '&audio=4&start=360');
       assert.strictEqual(prepRes.status, 200);
       const prep = JSON.parse(prepRes.body);
+      prepKey = prep.key || null;
       assert.strictEqual(prep.mode, 'hls');
       assert.strictEqual(prep.startOffset, 360);
       assert.strictEqual(typeof prep.meta.video.dolbyVision, 'boolean');
@@ -202,14 +231,15 @@ async function testDolbyAndSeek() {
       const elapsed = Date.now() - t0;
       console.log(`  PASS: Seek to 360s completed end-to-end (prepare + m3u8 + init.mp4 + seg_00000) in ${elapsed}ms`);
       assert(elapsed < 2000, `Seek latency ${elapsed}ms is excessively slow`);
-
-      // Clean up session
+    }
+  } finally {
+    if (prepKey) {
       await new Promise((resolve) => {
-        const req = http.request(`http://127.0.0.1:${port}/api/hls/${prep.key}/stop`, { method: 'POST' }, resolve);
+        const req = http.request(`http://127.0.0.1:${port}/api/hls/${prepKey}/stop`, { method: 'POST' }, resolve);
+        req.on('error', resolve);
         req.end();
       });
     }
-  } finally {
     server.close();
   }
 

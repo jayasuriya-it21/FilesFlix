@@ -44,7 +44,8 @@ function enqueueThumb(t, entry) {
 // Directory listing: folders first, then files, both alphabetically.
 router.get('/browse', async (req, res, next) => {
   try {
-    const dir = req.query.dir || '';
+    const dir = req.query.dir == null ? '' : req.query.dir;
+    if (typeof dir !== 'string') throw httpError(400, 'Invalid dir parameter');
     const t = await resolveTarget(dir);
     if (t.abs !== t.rootReal) {
       const st = await fsp.stat(t.abs);
@@ -108,7 +109,9 @@ router.get('/browse', async (req, res, next) => {
 // Real-time search across the whole library (bounded, cached-free, simple).
 router.get('/search', async (req, res, next) => {
   try {
-    const q = String(req.query.q || '').trim().toLowerCase();
+    const rawQ = req.query.q == null ? '' : req.query.q;
+    if (typeof rawQ !== 'string') throw httpError(400, 'Invalid q parameter');
+    const q = rawQ.trim().toLowerCase();
     if (!q) return res.json({ dir: '', results: [] });
     const t = await resolveTarget('');
 
@@ -138,6 +141,7 @@ router.get('/search', async (req, res, next) => {
             const st = await fsp.stat(path.join(abs, d.name));
             results.push({
               name: d.name,
+              dir: false,
               rel,
               cat: types.categorize(d.name),
               size: st.size,
