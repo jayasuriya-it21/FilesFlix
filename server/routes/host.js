@@ -144,6 +144,62 @@ router.get('/host/roots', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+const types = require('../media/types');
+
+const SKIP_SCAN_DIRS = new Set(['$RECYCLE.BIN', 'SYSTEM VOLUME INFORMATION']);
+const MAX_SCAN_ENTRIES = 50000;
+const MAX_SCAN_DEPTH = 10;
+
+// Bounded recursive library summary (file counts by category + total bytes).
+router.get('/host/scan', async (req, res, next) => {
+  try {
+    const mediaDir = config.get().mediaDir;
+    if (!mediaDir) return res.status(400).json({ error: 'No media directory configured' });
+    const rootReal = await fsp.realpath(mediaDir);
+    const counts = { video: 0, audio: 0, image: 0, doc: 0, subtitle: 0, other: 0 };
+    let totalFiles = 0;
+    let totalBytes = 0;
+    let scanned = 0;
+    let truncated = false;
+
+    const walk = async (abs, depth) => {
+      if (scanned >= MAX_SCAN_ENTRIES || depth > MAX_SCAN_DEPTH) {
+        truncated = true;
+        return;
+      }
+      let dirents;
+      try {
+        dirents = await fsp.readdir(abs, { withFileTypes: true });
+      } catch (_) {
+        return;
+      }
+      for (const d of dirents) {
+        if (scanned >= MAX_SCAN_ENTRIES) { truncated = true; return; }
+        if (d.name.startsWith('.')) continue;
+        if (d.isDirectory()) {
+          if (SKIP_SCAN_DIRS.has(d.name.toUpperCase())) continue;
+          scanned++;
+          await walk(path.join(abs, d.name), depth + 1);
+        } else if (d.isFile()) {
+          const upper = d.name.toUpperCase();
+          if (upper === 'DESKTOP.INI' || upper === 'THUMBS.DB') continue;
+          scanned++;
+          try {
+            const st = await fsp.stat(path.join(abs, d.name));
+            const cat = types.categorize(d.name);
+            counts[cat] = (counts[cat] || 0) + 1;
+            totalFiles++;
+            totalBytes += st.size;
+          } catch (_) { /* vanished mid-scan */ }
+        }
+      }
+    };
+
+    await walk(rootReal, 0);
+    res.json({ totalFiles, totalBytes, counts, truncated });
+  } catch (e) { next(e); }
+});
+
 // Recent activity log
 router.get('/host/logs', (req, res) => {
   const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 100));
