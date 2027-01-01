@@ -77,6 +77,8 @@
   const sheetTitle = $('sheetTitle');
   const sheetMeta = $('sheetMeta');
   const sheetPlay = $('sheetPlay');
+  const sheetDownload = $('sheetDownload');
+  const sheetCopyLink = $('sheetCopyLink');
   const sheetFolder = $('sheetFolder');
   const sheetClose = $('sheetClose');
 
@@ -278,7 +280,24 @@
     searchClear.hidden = true;
   }
 
-  function navTo(key) {
+  function syncUrl(replace) {
+    if (!window.history || !window.location) return;
+    const params = new URLSearchParams();
+    if (state.mode === 'files') {
+      params.set('mode', 'files');
+      if (state.cwd) params.set('dir', state.cwd);
+      if (state.filter && state.filter !== 'all') params.set('filter', state.filter);
+    }
+    const qs = params.toString();
+    const next = window.location.pathname + (qs ? '?' + qs : '');
+    if (next === window.location.pathname + window.location.search) return;
+    try {
+      if (replace) window.history.replaceState({ mode: state.mode, cwd: state.cwd, filter: state.filter }, '', next);
+      else window.history.pushState({ mode: state.mode, cwd: state.cwd, filter: state.filter }, '', next);
+    } catch (_) { /* ignore history restrictions */ }
+  }
+
+  function navTo(key, skipHistory) {
     const gen = ++state.gen;
     hideEmpty();
     closeSheet();
@@ -287,8 +306,11 @@
 
     if (key === 'home') {
       state.mode = 'home';
+      state.cwd = '';
+      state.filter = 'all';
       homeView.hidden = false;
       filesView.hidden = true;
+      if (!skipHistory) syncUrl(false);
       renderHome(gen);
       return;
     }
@@ -299,10 +321,11 @@
     syncFilterChips();
     homeView.hidden = true;
     filesView.hidden = false;
+    if (!skipHistory) syncUrl(false);
     loadBrowse('');
   }
 
-  async function navigate(dir) {
+  async function navigate(dir, skipHistory) {
     if (state.mode === 'home') state.filter = 'all';
     state.mode = 'files';
     homeView.hidden = true;
@@ -312,6 +335,7 @@
     state.cwd = dir;
     exitSearchUI();
     syncFilterChips();
+    if (!skipHistory) syncUrl(false);
     await loadBrowse(dir);
   }
 
@@ -867,6 +891,10 @@
     sheetTitle.textContent = entry.name;
     sheetMeta.textContent = '';
     sheetMeta.appendChild(metaChip(fmtSize(entry.size)));
+    if (sheetDownload) {
+      sheetDownload.href = downloadURL(entry.rel);
+      sheetDownload.setAttribute('download', entry.name);
+    }
     sheetImg.hidden = false;
     sheetImg.alt = entry.name;
     sheetImg.removeAttribute('src');
@@ -957,6 +985,33 @@
     closeSheet();
     Player.open({ rel: entry.rel, name: entry.name, audio: false, folderEntries: ctx }, vids, idx);
   });
+
+  if (sheetCopyLink) {
+    const defaultCopyHtml = sheetCopyLink.innerHTML;
+    sheetCopyLink.addEventListener('click', async () => {
+      const entry = sheetEntry;
+      if (!entry) return;
+      const fullUrl = window.location.origin + streamURL(entry.rel);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(fullUrl);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = fullUrl;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        sheetCopyLink.textContent = 'Copied!';
+      } catch (_) {
+        sheetCopyLink.textContent = 'Copy failed';
+      }
+      setTimeout(() => { if (sheetCopyLink) sheetCopyLink.innerHTML = defaultCopyHtml; }, 1600);
+    });
+  }
 
   sheetFolder.addEventListener('click', () => {
     const entry = sheetEntry;
@@ -1140,6 +1195,8 @@
       '#emptyRetry',
       '#emptyHost',
       '#sheetPlay',
+      '#sheetDownload',
+      '#sheetCopyLink',
       '#sheetFolder',
       '#sheetClose',
       '#lightboxClose'
@@ -1268,7 +1325,25 @@
     }
   });
 
-  /* ---------- boot ---------- */
+  /* ---------- boot & browser history ---------- */
+
+  function applyLocation() {
+    const params = new URLSearchParams(window.location.search || '');
+    const mode = params.get('mode');
+    const dir = params.get('dir') || '';
+    const filter = params.get('filter') || 'all';
+    if (mode === 'files' || dir) {
+      state.filter = ['all', 'video', 'audio', 'image', 'doc', 'other'].includes(filter) ? filter : 'all';
+      navigate(dir, true);
+    } else {
+      navTo('home', true);
+    }
+  }
+
+  window.addEventListener('popstate', () => {
+    if (window.Player && window.Player.isOpen()) return;
+    applyLocation();
+  });
 
   (async function boot() {
     try {
@@ -1276,14 +1351,14 @@
       const cfg = await res.json();
       rootName = cfg.rootName || 'Library';
       if (cfg.hasMedia) {
-        navTo('home');
+        applyLocation();
       } else {
-        showEmpty('FileFlix is not set up yet',
+        showEmpty('FilesFlix is not set up yet',
           'No media directory is configured. Open the Host panel to pick a folder.',
           { icon: I.folder, host: true });
       }
     } catch (_) {
-      showEmpty('Cannot reach FileFlix',
+      showEmpty('Cannot reach FilesFlix',
         'Check that the host machine is still on the network, then try again.',
         { icon: I.alert, retry: () => window.location.reload() });
     }

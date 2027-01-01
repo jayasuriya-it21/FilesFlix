@@ -739,7 +739,7 @@
     const cur = currentVirtualTime();
     if (!isFinite(cur)) return;
     seekTo(cur + delta);
-    flashSkip(delta < 0 ? 'left' : 'right');
+    flashSkip(delta < 0 ? 'left' : 'right', Math.abs(Math.round(delta)) + ' s');
   }
 
   // pointer-based dragging (mouse + touch unified)
@@ -1098,7 +1098,7 @@
     pMenu.setAttribute('aria-label', 'Playback settings');
 
     pMenu.appendChild(menuLabel('Playback speed'));
-    for (const v of [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]) {
+    for (const v of [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]) {
       pMenu.appendChild(menuItem(v + '×', Math.abs(video.playbackRate - v) < 0.01, () => {
         video.playbackRate = v;
         video.defaultPlaybackRate = v;
@@ -1445,10 +1445,10 @@
     showTapGlyph._t = setTimeout(() => tapGlyph.classList.remove('on'), 340);
   }
 
-  function flashSkip(side) {
+  function flashSkip(side, label) {
     skipFlash.className = side; // 'left' | 'right' (resets any .on)
     skipFlashIcon.innerHTML = side === 'left' ? I.rew10 : I.fwd10;
-    skipFlashText.textContent = '10 s';
+    skipFlashText.textContent = label || '10 s';
     // force reflow so the transition retriggers on rapid skips
     void skipFlash.offsetWidth;
     skipFlash.classList.add('on');
@@ -1559,8 +1559,15 @@
     else if (k === 'MediaPause') { ev.preventDefault(); video.pause(); }
     else if (k === 'MediaRewind') { ev.preventDefault(); seekBy(-10); }
     else if (k === 'MediaFastForward') { ev.preventDefault(); seekBy(10); }
-    else if (k === 'ArrowLeft') { ev.preventDefault(); ev.stopPropagation(); seekBy(-10); }
-    else if (k === 'ArrowRight') { ev.preventDefault(); ev.stopPropagation(); seekBy(10); }
+    else if (k === 'ArrowLeft') { ev.preventDefault(); ev.stopPropagation(); seekBy(ev.shiftKey ? -60 : -10); }
+    else if (k === 'ArrowRight') { ev.preventDefault(); ev.stopPropagation(); seekBy(ev.shiftKey ? 60 : 10); }
+    else if (k === ',' || k === '.') {
+      if (video.paused && isFinite(video.duration) && video.duration > 0) {
+        ev.preventDefault(); ev.stopPropagation();
+        const step = (k === '.' ? 1 : -1) / 24;
+        try { video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + step)); } catch (_) {}
+      }
+    }
     else if (k === 'ArrowUp') { ev.preventDefault(); ev.stopPropagation(); nudgeVolume(0.05); }
     else if (k === 'ArrowDown') { ev.preventDefault(); ev.stopPropagation(); nudgeVolume(-0.05); }
     else if (k === 'm' || k === 'M') toggleMute();

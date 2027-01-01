@@ -214,11 +214,44 @@
     return n.toFixed(n >= 10 || i === 0 ? 0 : 1) + ' ' + u[i];
   }
 
+  async function scanLibrary() {
+    const btn = $('scanBtn');
+    const out = $('scanResult');
+    if (!btn || !out || btn.disabled) return;
+    btn.disabled = true;
+    note(out, 'Scanning library…');
+    try {
+      const res = await fetch('/api/host/scan');
+      if (res.status === 401) { authenticated(false); return; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        note(out, data.error || 'Scan failed', true);
+        return;
+      }
+      const c = data.counts || {};
+      const parts = [
+        `${data.totalFiles} files (${fmtBytes(data.totalBytes || 0)})`,
+        c.video ? `${c.video} videos` : '',
+        c.audio ? `${c.audio} audio` : '',
+        c.image ? `${c.image} images` : '',
+        c.doc ? `${c.doc} docs` : '',
+        c.subtitle ? `${c.subtitle} subs` : '',
+        data.truncated ? '(capped at scan limit)' : ''
+      ].filter(Boolean);
+      note(out, parts.join(' · '));
+    } catch (_) {
+      note(out, 'Could not reach the FilesFlix server.', true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   // ---------- events ----------
 
   gateBtn.addEventListener('click', gateGo);
   $('pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') gateGo(); });
   $('saveDir').addEventListener('click', saveDir);
+  if ($('scanBtn')) $('scanBtn').addEventListener('click', scanLibrary);
   $('logoutBtn').addEventListener('click', async () => {
     await fetch('/api/host/logout', { method: 'POST' });
     authenticated(false);
